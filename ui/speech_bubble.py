@@ -43,6 +43,9 @@ BUBBLE_READING_MAX_SEC: float = 6.0
 BUBBLE_GLOBAL_COOLDOWN: float = 8.0         # Minimum gap between normal reactions (s)
 BLUNDER_MIN_PLAYER_MOVES_BETWEEN: int = 6   # At most 1 blunder reaction per 6 human moves
 BLUNDER_MAX_PER_GAME: int = 3               # At most 3 blunder reactions per game
+# Minimum priority allowed to interrupt an actively playing voice clip mid-sentence
+# (endgame WIN/LOSS/DRAW=90, PLAYER_BRILLIANT=95, PLAYER_BLUNDER=100).
+VOICE_INTERRUPT_MIN_PRIORITY: int = 90
 
 # Setup panel behavior (stays visible by default; set True to enable auto roll-left there)
 SETUP_BUBBLE_AUTO_DISMISS: bool = False
@@ -69,6 +72,7 @@ class SpeechLine:
     weight: float = 1.0
     priority: int = 50
     cooldown: float = 0.0
+    voice_enabled: bool = True
 
 
 _DEFAULT_FALLBACK_LINES: tuple[SpeechLine, ...] = (
@@ -131,6 +135,7 @@ def load_speech_lines(path: Path | None = None, *, force_reload: bool = False) -
                         weight=max(0.01, float(item.get("weight", 1.0))),
                         priority=int(item.get("priority", 50)),
                         cooldown=max(0.0, float(item.get("cooldown", 0.0))),
+                        voice_enabled=bool(item.get("voice_enabled", True)),
                     )
                 )
         except Exception as exc:
@@ -216,6 +221,7 @@ class SpeechBubbleController:
         self._audio_done_elapsed: float = 0.0
         self._pending_line: SpeechLine | None = None
         self._pending_auto_dismiss: bool = True
+        self._pending_visible_duration: float = BUBBLE_VISIBLE_DURATION
 
         # Cooldown, dedup, and per-game blunder guardrails
         self._clock: float = 0.0
@@ -276,6 +282,38 @@ class SpeechBubbleController:
         self._audio_started = False
         self._audio_done_elapsed = 0.0
         self._pending_line = None
+        self._pending_visible_duration = BUBBLE_VISIBLE_DURATION
+
+    def show_custom_text(
+        self,
+        text: str,
+        *,
+        auto_dismiss: bool = True,
+        visible_duration: float | None = BUBBLE_VISIBLE_DURATION,
+        voice_enabled: bool = False,
+    ) -> None:
+        """Display ad-hoc text cleanly through the controller (keeps bubble open if already visible)."""
+        if not text:
+            return
+        was_visible = self._phase == BubblePhase.VISIBLE
+        custom_line = SpeechLine(
+            id="dynamic_chat",
+            bots=(self._bot_id,),
+            event="DYNAMIC",
+            text=text,
+            priority=50,
+            voice_enabled=bool(voice_enabled),
+        )
+        self._activate_line(
+            custom_line,
+            auto_dismiss=auto_dismiss,
+            bypass_cooldown=True,
+            visible_duration=visible_duration,
+        )
+        if was_visible and not self._reduced_motion:
+            self._phase = BubblePhase.VISIBLE
+            self._visible_elapsed = 0.0
+            self._phase_elapsed = BUBBLE_APPEAR_DURATION + BUBBLE_TEXT_DURATION
 
     def show_setup_greeting(self, fallback_text: str = "") -> SpeechLine | None:
         """Display the bot's greeting in the setup panel and play its greeting clip once."""
@@ -350,6 +388,12 @@ class SpeechBubbleController:
         if active_busy:
             if chosen.priority <= cur_priority:
                 return None
+            # Protect actively playing voice clips from mid-sentence cutoffs by lower-priority events
+            if (
+                self._voice_currently_playing()
+                and chosen.priority < VOICE_INTERRUPT_MIN_PRIORITY
+            ):
+                return None
             # Higher-priority line preempts current bubble quickly & stops its audio
             if self._stop_audio is not None:
                 try:
@@ -359,7 +403,7 @@ class SpeechBubbleController:
             self._record_trigger_metadata(chosen, move_ply, player_move_number)
             self._pending_line = chosen
             self._pending_auto_dismiss = auto_dismiss
-            self._visible_duration = compute_visible_duration(
+            self._pending_visible_duration = compute_visible_duration(
                 chosen.text, fixed_duration=visible_duration
             )
             if self._reduced_motion:
@@ -373,6 +417,44 @@ class SpeechBubbleController:
                 self._phase = BubblePhase.DISMISSING
                 self._phase_elapsed = 0.0
                 self._dismiss_duration = BUBBLE_FAST_PREEMPT_DURATION
+            return chosen
+
+        # Guard the DISMISSING phase so queued higher-priority preemptions cannot be overwritten
+        if self._phase == BubblePhase.DISMISSING:
+            if self._pending_line is not None:
+                if chosen.priority <= self._pending_line.priority:
+                    return None
+                self._record_trigger_metadata(chosen, move_ply, player_move_number)
+                self._pending_line = chosen
+                self._pending_auto_dismiss = auto_dismiss
+                self._pending_visible_duration = compute_visible_duration(
+                    chosen.text, fixed_duration=visible_duration
+                )
+                return chosen
+            if (
+                not bypass_cooldown
+                and chosen.priority < 80
+                and (self._clock - self._last_bubble_start) < BUBBLE_GLOBAL_COOLDOWN
+            ):
+                return None
+            self._record_trigger_metadata(chosen, move_ply, player_move_number)
+            if self._reduced_motion:
+                self._activate_line(
+                    chosen,
+                    auto_dismiss=auto_dismiss,
+                    bypass_cooldown=True,
+                    visible_duration=visible_duration,
+                )
+            else:
+                self._pending_line = chosen
+                self._pending_auto_dismiss = auto_dismiss
+                self._pending_visible_duration = compute_visible_duration(
+                    chosen.text, fixed_duration=visible_duration
+                )
+                self._dismiss_duration = min(
+                    self._dismiss_duration,
+                    self._phase_elapsed + BUBBLE_FAST_PREEMPT_DURATION,
+                )
             return chosen
 
         # Global cooldown between sequential bubbles (bypassed for high-priority events >= 80)
@@ -441,7 +523,7 @@ class SpeechBubbleController:
             self._phase = BubblePhase.APPEARING
 
         self._audio_started = False
-        if self._play_audio is not None:
+        if line.voice_enabled and self._play_audio is not None:
             try:
                 self._audio_started = bool(self._play_audio(line, self._bot_id))
             except Exception:
@@ -506,11 +588,12 @@ class SpeechBubbleController:
                 if self._pending_line is not None:
                     nxt = self._pending_line
                     nxt_auto = self._pending_auto_dismiss
+                    nxt_dur = self._pending_visible_duration
                     self._pending_line = None
                     self._activate_line(
                         nxt,
                         auto_dismiss=nxt_auto,
-                        visible_duration=self._visible_duration,
+                        visible_duration=nxt_dur,
                     )
                 else:
                     self._phase = BubblePhase.HIDDEN

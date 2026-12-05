@@ -262,7 +262,8 @@ def _probe_stockfish_binary() -> tuple[str, str]:
 def run_selfcheck(*, write_log: bool = True, log_dir: Path | None = None) -> int:
     """Run non-interactive environment diagnostics, write selfcheck.log, and return exit code."""
     from calibration.build_book import query_book_moves
-    from ui.sound_manager import SOUND_NAMES
+    from ui.sound_manager import SOUND_NAMES, resolve_voice_clip_path
+    from ui.speech_bubble import normalize_bot_id
 
     lines: list[str] = []
     critical_failures: list[str] = []
@@ -363,15 +364,37 @@ def run_selfcheck(*, write_log: bool = True, log_dir: Path | None = None) -> int
         if not req_data.is_file():
             missing_files.append(f"data/{req_data.name}")
 
-    # Check voice clips referenced in speech_lines.json
+    # Check all voice-enabled clips resolved from speech_lines.json (explicit & per-bot)
     missing_voices: list[str] = []
+    checked_voice_mappings = 0
     if SPEECH_LINES_PATH.is_file():
         try:
             sl_raw = json.loads(SPEECH_LINES_PATH.read_text(encoding="utf-8"))
             for item in sl_raw.get("lines", []):
-                aud = item.get("audio")
-                if aud and not (VOICE_DIR / aud).is_file():
-                    missing_voices.append(f"assets/sounds/voice/{aud}")
+                if not bool(item.get("voice_enabled", True)):
+                    continue
+                line_id = str(item.get("id", "")).strip()
+                explicit_aud = str(item["audio"]) if item.get("audio") else None
+                bots_raw = item.get("bots") or item.get("bot") or ()
+                if isinstance(bots_raw, str):
+                    bots = (normalize_bot_id(bots_raw),)
+                else:
+                    bots = tuple(normalize_bot_id(str(b)) for b in bots_raw)
+                if not bots:
+                    bots = ("focus_ken",)
+                for bot_id in bots:
+                    checked_voice_mappings += 1
+                    resolved = resolve_voice_clip_path(
+                        VOICE_DIR, bot_id, line_id, explicit_audio=explicit_aud
+                    )
+                    if resolved is None:
+                        expected = (
+                            f"assets/sounds/voice/{explicit_aud}"
+                            if explicit_aud
+                            else f"assets/sounds/voice/{bot_id}/{line_id}.wav"
+                        )
+                        if expected not in missing_voices:
+                            missing_voices.append(expected)
         except Exception as exc:
             critical_failures.append(f"Invalid speech_lines.json: {exc}")
 
@@ -398,9 +421,13 @@ def run_selfcheck(*, write_log: bool = True, log_dir: Path | None = None) -> int
         emit("Runtime files: OK (all required SVGs, UI assets, SFX, and data files present)")
 
     if missing_voices:
-        emit(f"Voice clips:  WARNING ({len(missing_voices)} missing; bubbles will show silently)")
+        sample = ", ".join(missing_voices[:6])
+        emit(
+            f"Voice clips:  WARNING ({len(missing_voices)}/{checked_voice_mappings} missing; "
+            f"bubbles will show silently: {sample})"
+        )
     else:
-        emit("Voice clips:  OK")
+        emit(f"Voice clips:  OK ({checked_voice_mappings}/{checked_voice_mappings} resolved)")
 
     overall = "PASS" if not critical_failures else f"FAIL ({len(critical_failures)} issue(s))"
     emit(f"Overall:      {overall}")

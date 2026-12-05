@@ -64,6 +64,8 @@ from ui.speech_bubble import (
     BUBBLE_VISIBLE_DURATION,
     BubblePhase,
     SpeechBubbleController,
+    SpeechLine,
+    VOICE_INTERRUPT_MIN_PRIORITY,
     compute_visible_duration,
     get_lines_for_event,
     load_speech_lines,
@@ -2874,6 +2876,254 @@ def test_deferred_setup_greeting_and_smooth_transitions():
     assert played_voices == []
 
 
+def test_voice_over_trigger_accuracy_and_endgame_lines():
+    """Verify board-event speaker rules, Queen-only promo, post-slide timing,
+    per-line voice_enabled, mid-sentence cutoff protection, DISMISSING race fix,
+    and endgame WIN/LOSS/DRAW lines (including the 3 new player-win lines)."""
+    lines = load_speech_lines(force_reload=True)
+
+    # 1. All 3 new player-win lines (+ existing bot_loss) and all 3 new user-loss lines (+ bot_win)
+    expected_loss_texts = {
+        "Nice game! You got me that time.",
+        "Grabe maayoha bossing oy",
+        "Daog ka boss",
+        "Nice game boss",
+    }
+    expected_win_texts = {
+        "GG! Want a rematch?",
+        "Nice game boss",
+        "HAHAHA na pildi",
+        "Nice try boss",
+    }
+    for bot_id in ("sick_ken", "focus_ken", "condition_ken"):
+        loss_lines = get_lines_for_event("LOSS", bot_id, lines=lines)
+        assert {ln.text for ln in loss_lines} == expected_loss_texts
+        assert all(ln.voice_enabled is True for ln in loss_lines)
+        win_lines = get_lines_for_event("WIN", bot_id, lines=lines)
+        assert {ln.text for ln in win_lines} == expected_win_texts
+        assert all(ln.voice_enabled is True for ln in win_lines)
+
+    # 2. Per-line voice_enabled=False shows bubble silently without invoking play_audio
+    audio_calls: list[str] = []
+    silent_line = SpeechLine(
+        id="silent_check",
+        bots=("focus_ken",),
+        event="CHECK",
+        text="Silent check",
+        priority=60,
+        voice_enabled=False,
+    )
+    ctrl_silent = SpeechBubbleController(
+        "focus_ken",
+        lines=(silent_line,),
+        play_audio=lambda ln, _bid: audio_calls.append(ln.id) or True,
+    )
+    assert ctrl_silent.trigger_event("CHECK", move_ply=2) is not None
+    assert ctrl_silent.is_visible is True
+    assert ctrl_silent.text == "Silent check"
+    assert audio_calls == []
+
+    # 3. Mid-sentence cutoff protection & DISMISSING preemption race fix
+    audio_state = {"playing": True, "stopped": 0}
+    ctrl = SpeechBubbleController(
+        "focus_ken",
+        lines=lines,
+        reduced_motion=False,
+        is_audio_playing=lambda: audio_state["playing"],
+        play_audio=lambda _ln, _bid: True,
+        stop_audio=lambda: audio_state.__setitem__("stopped", audio_state["stopped"] + 1),
+    )
+    assert VOICE_INTERRUPT_MIN_PRIORITY == 90
+    assert ctrl.trigger_event("PLAYER_DUBIOUS", move_ply=3, player_move_number=2) is not None
+    for _ in range(10):
+        ctrl.update(1 / 30.0)
+    assert ctrl.phase == BubblePhase.VISIBLE
+
+    # While PLAYER_DUBIOUS (pri 55) is actively speaking, CHECK (pri 60) must NOT cut it off
+    assert ctrl.trigger_event("CHECK", move_ply=4) is None
+    assert ctrl.current_line is not None and ctrl.current_line.event == "PLAYER_DUBIOUS"
+
+    # High-priority PLAYER_BLUNDER (pri 100 >= 90) CAN preempt and enters fast DISMISSING
+    assert ctrl.trigger_event("PLAYER_BLUNDER", move_ply=5, player_move_number=3) is not None
+    assert ctrl.phase == BubblePhase.DISMISSING
+
+    # Lower-priority CHECK/CASTLE arriving during DISMISSING must NOT overwrite pending PLAYER_BLUNDER
+    assert ctrl.trigger_event("CHECK", move_ply=6) is None
+    assert ctrl.trigger_event("CASTLE", move_ply=7) is None
+    for _ in range(10):
+        ctrl.update(1 / 30.0)
+    assert ctrl.current_line is not None and ctrl.current_line.event == "PLAYER_BLUNDER"
+
+    # 4. Human castling / check / heavy capture / promotion must NOT trigger bot board lines
+    #    and must NOT block human move-quality evaluation on the same ply
+    screen, worker = _game_screen("White")
+    eval_queue: list[PlayerMoveEvaluation] = []
+    worker.poll_player_eval = lambda: eval_queue.pop(0) if eval_queue else None
+
+    # Position where White (human) can castle kingside AND Black (bot) can castle kingside
+    castle_game = ChessGame("r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 0 1")
+    screen._game = castle_game
+    screen._board.attach_game(castle_game, flipped=False)
+    screen._speech.reset_for_match()
+
+    # Human castles e1g1 -> must NOT fire bot's "King safely tucked away."
+    assert screen._apply_player_move(chess.E1, chess.G1, None) is True
+    _finish_animation(screen)
+    assert screen._speech.is_visible is False
+
+    # Position where human gives check AND blunders on ply 1 -> CHECK must not block PLAYER_BLUNDER
+    chk_game = ChessGame("4k3/8/8/8/8/8/4Q3/4K3 w - - 0 1")
+    screen._game = chk_game
+    screen._board.attach_game(chk_game, flipped=False)
+    screen._speech.reset_for_match()
+    assert screen._apply_player_move(chess.E2, chess.E7, None) is True
+    assert screen._game.last_move is not None and screen._game.last_move.is_check
+    eval_queue.append(
+        PlayerMoveEvaluation(
+            generation=screen._match_generation,
+            move_ply=1,
+            player_move_number=screen._player_move_count,
+            event="PLAYER_BLUNDER",
+            cp_loss=500,
+            move_uci="e2e7",
+            board_before_fen="4k3/8/8/8/8/8/4Q3/4K3 w - - 0 1",
+        )
+    )
+    _finish_animation(screen)
+    assert screen._speech.is_visible is True
+    assert screen._speech.current_line is not None
+    assert screen._speech.current_line.event == "PLAYER_BLUNDER"
+    screen._sound_manager.stop_voice()
+
+    # 5. Bot castling DOES fire CASTLE after slide; bot underpromotion (Knight) must NOT say
+    #    "Fresh queen on the board!", while bot Queen promotion DOES fire — ONLY AFTER landing
+    bot_castle_game = ChessGame("r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R b KQkq - 0 1")
+    screen._game = bot_castle_game
+    screen._board.attach_game(bot_castle_game, flipped=False)
+    screen._speech.reset_for_match()
+    screen._apply_bot_move(chess.Move.from_uci("e8g8"))
+    assert screen._board.is_animating is True
+    assert screen._speech.is_visible is False
+    _finish_animation(screen)
+    assert screen._speech.is_visible is True
+    assert screen._speech.current_line is not None
+    assert screen._speech.current_line.event == "CASTLE"
+    screen._sound_manager.stop_voice()
+
+    promo_game = ChessGame("4k3/8/8/8/8/8/p3K2P/8 b - - 0 1")
+    screen._game = promo_game
+    screen._board.attach_game(promo_game, flipped=False)
+    screen._speech.reset_for_match()
+    screen._apply_bot_move(chess.Move.from_uci("a2a1n"))
+    _finish_animation(screen)
+    assert screen._speech.is_visible is False
+
+    promo_q_game = ChessGame("4k3/8/8/8/8/8/p3K2P/8 b - - 0 1")
+    screen._game = promo_q_game
+    screen._board.attach_game(promo_q_game, flipped=False)
+    screen._speech.reset_for_match()
+    screen._apply_bot_move(chess.Move.from_uci("a2a1q"))
+    # Must NOT fire mid-slide!
+    assert screen._board.is_animating is True
+    assert screen._speech.is_visible is False
+    _finish_animation(screen)
+    assert screen._speech.is_visible is True
+    assert screen._speech.current_line is not None
+    assert screen._speech.current_line.event == "PROMOTION"
+    screen._sound_manager.stop_voice()
+
+    # 6. Game-ending heavy capture (stalemate) must NOT fire HEAVY_CAPTURE blip;
+    #    instead fires DRAW once the final piece lands
+    stale_game = ChessGame("7k/5K2/6r1/8/8/8/8/6Q1 w - - 0 1")
+    screen._game = stale_game
+    screen._board.attach_game(stale_game, flipped=False)
+    screen._speech.reset_for_match()
+    screen._endgame_speech_fired = False
+    screen._pending_endgame_speech_event = None
+    assert screen._apply_player_move(chess.G1, chess.G6, None) is True
+    assert screen._game.is_stalemate is True
+    assert screen._board.is_animating is True
+    assert screen._speech.is_visible is False
+    _finish_animation(screen)
+    assert screen._show_endgame_popup is True
+    assert screen._speech.is_visible is True
+    assert screen._speech.current_line is not None
+    assert screen._speech.current_line.event == "DRAW"
+    screen._sound_manager.stop_voice()
+
+    # 7. Player checkmates bot -> waits for animation -> fires LOSS (one of the 4 player-win lines)
+    #    and starting a new game immediately clears it (never leaks)
+    mate_game = ChessGame("6k1/5ppp/8/8/8/8/8/3Q2K1 w - - 0 1")
+    screen._game = mate_game
+    screen._board.attach_game(mate_game, flipped=False)
+    screen._speech.reset_for_match()
+    screen._endgame_speech_fired = False
+    screen._pending_endgame_speech_event = None
+    screen._show_endgame_popup = False
+    assert screen._apply_player_move(chess.D1, chess.D8, None) is True
+    assert screen._game.is_checkmate is True
+    assert screen._board.is_animating is True
+    assert screen._speech.is_visible is False
+    _finish_animation(screen)
+    assert screen._speech.is_visible is True
+    assert screen._speech.current_line is not None
+    assert screen._speech.current_line.event == "LOSS"
+    assert screen._speech.text in expected_loss_texts
+    # Endgame win bubble stays visible on the Game Over screen until rematch/exit
+    screen._sound_manager.stop_voice()
+    for _ in range(360):
+        screen.update(1 / 60.0)
+    assert screen._speech.is_visible is True
+    assert screen._speech.phase == BubblePhase.VISIBLE
+    screen.draw()
+    screen._begin_new_game()
+    assert screen._speech.is_visible is False
+
+    # 8. Bot checkmates player (Fool's Mate) -> fires WIN bubble + voice after final piece lands
+    screen._apply_player_move(chess.F2, chess.F3, None)
+    _finish_animation(screen)
+    screen._apply_bot_move(chess.Move.from_uci("e7e5"))
+    _finish_animation(screen)
+    screen._apply_player_move(chess.G2, chess.G4, None)
+    _finish_animation(screen)
+    screen._apply_bot_move(chess.Move.from_uci("d8h4"))
+    assert screen._board.is_animating is True
+    assert screen._speech.is_visible is False
+    _finish_animation(screen)
+    assert screen._speech.is_visible is True
+    assert screen._speech.current_line is not None
+    assert screen._speech.current_line.event == "WIN"
+    assert screen._speech.text in expected_win_texts
+    screen._sound_manager.stop_voice()
+    for _ in range(360):
+        screen.update(1 / 60.0)
+    assert screen._speech.is_visible is True
+    assert screen._speech.phase == BubblePhase.VISIBLE
+    screen.draw()
+
+    # 9. Bot timeout (user wins) -> LOSS; user timeout (user loses) -> WIN; resign stays silent
+    screen._begin_new_game()
+    screen._game.timeout("black")
+    screen._refresh_result()
+    assert screen._speech.is_visible is True
+    assert screen._speech.current_line is not None
+    assert screen._speech.current_line.event == "LOSS"
+    assert screen._speech.text in expected_loss_texts
+
+    screen._begin_new_game()
+    screen._game.timeout("white")
+    screen._refresh_result()
+    assert screen._speech.is_visible is True
+    assert screen._speech.current_line is not None
+    assert screen._speech.current_line.event == "WIN"
+    assert screen._speech.text in expected_win_texts
+
+    screen._begin_new_game()
+    screen._resign()
+    assert screen._speech.is_visible is False
+    screen.close()
+
+
 if __name__ == "__main__":
     test_orientation_round_trip()
     test_orientation_corners_and_off_board()
@@ -2915,6 +3165,7 @@ if __name__ == "__main__":
     test_multiple_premoves_multi_piece_single_piece_and_illegal_clear()
     test_chess_game_cached_status_stays_accurate()
     test_deferred_setup_greeting_and_smooth_transitions()
+    test_voice_over_trigger_accuracy_and_endgame_lines()
     test_hamburger_toggle_does_not_overlap_profile_bubble()
     test_hamburger_menu_actions_after_game_over()
     test_move_review_arrow_keys_click_and_nav_bar()

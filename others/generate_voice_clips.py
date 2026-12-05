@@ -108,7 +108,13 @@ TTS_TEXT_OVERRIDES: dict[str, str] = {
     "brilliant_nakita": "Ah shet, shet, nakita ako!",
     "check": "Check! Watch the king!",
     "castle": "King safely tucked away!",
+    "loss_grabe_maayoha": "Grabeh, maayoha bossing oy!",
+    "loss_daog_ka_boss": "Daog ka, boss!",
+    "loss_nice_game_boss": "Nice game, boss!",
     "bot_win": "Gee gee! Want a rematch?",
+    "win_nice_game_boss": "Nice game, boss!",
+    "win_hahaha_napildi": "Hahaha! Napildi!",
+    "win_nice_try_boss": "Nice try, boss!",
 }
 
 # Per-bot greeting spoken overrides (greeting shares id="greeting" across bots)
@@ -139,7 +145,13 @@ LINE_LANGUAGES: dict[str, str] = {
     "castle": "en",
     "draw": "en",
     "bot_loss": "en",
+    "loss_grabe_maayoha": "ceb",
+    "loss_daog_ka_boss": "ceb",
+    "loss_nice_game_boss": "fil",
     "bot_win": "en",
+    "win_nice_game_boss": "fil",
+    "win_hahaha_napildi": "ceb",
+    "win_nice_try_boss": "fil",
 }
 
 _BASE_EVENTS = {"GREETING", "CHECK", "PROMOTION", "HEAVY_CAPTURE", "CASTLE", "DRAW", "WIN", "LOSS"}

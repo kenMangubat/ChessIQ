@@ -9,7 +9,8 @@
       "audio": null,
       "weight": 1.0,
       "priority": 20,
-      "cooldown": 0.0
+      "cooldown": 0.0,
+      "voice_enabled": true
     },
     {
       "id": "greeting",
@@ -19,7 +20,8 @@
       "audio": null,
       "weight": 1.0,
       "priority": 20,
-      "cooldown": 0.0
+      "cooldown": 0.0,
+      "voice_enabled": true
     },
     {
       "id": "greeting",
@@ -29,7 +31,8 @@
       "audio": null,
       "weight": 1.0,
       "priority": 20,
-      "cooldown": 0.0
+      "cooldown": 0.0,
+      "voice_enabled": true
     },
     {
       "id": "blunder_walang_kanin",
@@ -39,7 +42,8 @@
       "audio": "walang_kanin_buseng.wav",
       "weight": 1.4,
       "priority": 100,
-      "cooldown": 0.0
+      "cooldown": 0.0,
+      "voice_enabled": true
     },
     {
       "id": "blunder_bossing",
@@ -49,7 +53,8 @@
       "audio": null,
       "weight": 1.0,
       "priority": 100,
-      "cooldown": 0.0
+      "cooldown": 0.0,
+      "voice_enabled": true
     },
     {
       "id": "blunder_esmeringhoy",
@@ -59,7 +64,8 @@
       "audio": null,
       "weight": 1.0,
       "priority": 100,
-      "cooldown": 0.0
+      "cooldown": 0.0,
+      "voice_enabled": true
     },
     {
       "id": "mistake_sayop",
@@ -69,7 +75,8 @@
       "audio": null,
       "weight": 1.0,
       "priority": 75,
-      "cooldown": 0.0
+      "cooldown": 0.0,
+      "voice_enabled": true
     },
     {
       "id": "mistake_pataka",
@@ -79,7 +86,8 @@
       "audio": null,
       "weight": 1.0,
       "priority": 75,
-      "cooldown": 0.0
+      "cooldown": 0.0,
+      "voice_enabled": true
     },
     {
       "id": "mistake_bushet",
@@ -89,7 +97,8 @@
       "audio": null,
       "weight": 1.0,
       "priority": 75,
-      "cooldown": 0.0
+      "cooldown": 0.0,
+      "voice_enabled": true
     },
     {
       "id": "dubious_sure_ka",
@@ -99,7 +108,8 @@
       "audio": null,
       "weight": 1.0,
       "priority": 55,
-      "cooldown": 0.0
+      "cooldown": 0.0,
+      "voice_enabled": true
     },
     {
       "id": "dubious_wa_ka",
@@ -109,7 +119,8 @@
       "audio": null,
       "weight": 1.0,
       "priority": 55,
-      "cooldown": 0.0
+      "cooldown": 0.0,
+      "voice_enabled": true
     },
     {
       "id": "dubious_mura_sakto",
@@ -119,7 +130,8 @@
       "audio": null,
       "weight": 1.0,
       "priority": 55,
-      "cooldown": 0.0
+      "cooldown": 0.0,
+      "voice_enabled": true
     },
     {
       "id": "great_pa_kiss",
@@ -129,7 +141,8 @@
       "audio": null,
       "weight": 1.0,
       "priority": 80,
-      "cooldown": 0.0
+      "cooldown": 0.0,
+      "voice_enabled": true
     },
     {
       "id": "great_grabe_sir",
@@ -139,7 +152,8 @@
       "audio": null,
       "weight": 1.0,
       "priority": 80,
-      "cooldown": 0.0
+      "cooldown": 0.0,
+      "voice_enabled": true
     },
     {
       "id": "brilliant_omg",
@@ -149,7 +163,8 @@
       "audio": null,
       "weight": 1.0,
       "priority": 95,
-      "cooldown": 0.0
+      "cooldown": 0.0,
+      "voice_enabled": true
     },
     {
       "id": "brilliant_cheer",
@@ -159,7 +174,8 @@
       "audio": null,
       "weight": 1.0,
       "priority": 95,
-      "cooldown": 0.0
+      "cooldown": 0.0,
+      "voice_enabled": true
     },
     {
       "id": "brilliant_nakita",
@@ -169,7 +185,8 @@
       "audio": null,
       "weight": 1.0,
       "priority": 95,
-      "cooldown": 0.0
+      "cooldown": 0.0,
+      "voice_enabled": true
     },
     {
       "id": "check",
@@ -179,7 +196,8 @@
       "audio": null,
       "weight": 1.0,
       "priority": 60,
-      "cooldown": 10.0
+      "cooldown": 10.0,
+      "voice_enabled": true
     },
     {
       "id": "promotion",
@@ -189,7 +207,8 @@
       "audio": null,
       "weight": 1.0,
       "priority": 60,
-      "cooldown": 8.0
+      "cooldown": 8.0,
+      "voice_enabled": true
     },
     {
       "id": "heavy_capture",
@@ -199,7 +218,8 @@
       "audio": null,
       "weight": 1.0,
       "priority": 45,
-      "cooldown": 10.0
+      "cooldown": 10.0,
+      "voice_enabled": true
     },
     {
       "id": "castle",
@@ -209,7 +229,8 @@
       "audio": null,
       "weight": 1.0,
       "priority": 45,
-      "cooldown": 12.0
+      "cooldown": 12.0,
+      "voice_enabled": true
     },
     {
       "id": "draw",
@@ -219,7 +240,8 @@
       "audio": null,
       "weight": 1.0,
       "priority": 90,
-      "cooldown": 0.0
+      "cooldown": 0.0,
+      "voice_enabled": true
     },
     {
       "id": "bot_loss",
@@ -229,7 +251,41 @@
       "audio": null,
       "weight": 1.0,
       "priority": 90,
-      "cooldown": 0.0
+      "cooldown": 0.0,
+      "voice_enabled": true
+    },
+    {
+      "id": "loss_grabe_maayoha",
+      "bots": ["sick_ken", "focus_ken", "condition_ken"],
+      "event": "LOSS",
+      "text": "Grabe maayoha bossing oy",
+      "audio": null,
+      "weight": 1.2,
+      "priority": 90,
+      "cooldown": 0.0,
+      "voice_enabled": true
+    },
+    {
+      "id": "loss_daog_ka_boss",
+      "bots": ["sick_ken", "focus_ken", "condition_ken"],
+      "event": "LOSS",
+      "text": "Daog ka boss",
+      "audio": null,
+      "weight": 1.2,
+      "priority": 90,
+      "cooldown": 0.0,
+      "voice_enabled": true
+    },
+    {
+      "id": "loss_nice_game_boss",
+      "bots": ["sick_ken", "focus_ken", "condition_ken"],
+      "event": "LOSS",
+      "text": "Nice game boss",
+      "audio": null,
+      "weight": 1.2,
+      "priority": 90,
+      "cooldown": 0.0,
+      "voice_enabled": true
     },
     {
       "id": "bot_win",
@@ -239,7 +295,41 @@
       "audio": null,
       "weight": 1.0,
       "priority": 90,
-      "cooldown": 0.0
+      "cooldown": 0.0,
+      "voice_enabled": true
+    },
+    {
+      "id": "win_nice_game_boss",
+      "bots": ["sick_ken", "focus_ken", "condition_ken"],
+      "event": "WIN",
+      "text": "Nice game boss",
+      "audio": null,
+      "weight": 1.2,
+      "priority": 90,
+      "cooldown": 0.0,
+      "voice_enabled": true
+    },
+    {
+      "id": "win_hahaha_napildi",
+      "bots": ["sick_ken", "focus_ken", "condition_ken"],
+      "event": "WIN",
+      "text": "HAHAHA na pildi",
+      "audio": null,
+      "weight": 1.2,
+      "priority": 90,
+      "cooldown": 0.0,
+      "voice_enabled": true
+    },
+    {
+      "id": "win_nice_try_boss",
+      "bots": ["sick_ken", "focus_ken", "condition_ken"],
+      "event": "WIN",
+      "text": "Nice try boss",
+      "audio": null,
+      "weight": 1.2,
+      "priority": 90,
+      "cooldown": 0.0,
+      "voice_enabled": true
     }
   ]
 }

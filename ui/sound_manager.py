@@ -68,6 +68,26 @@ def select_move_sound(
     return "move_self" if is_player_move else "move_opponent"
 
 
+def resolve_voice_clip_path(
+    voice_dir: Path,
+    bot_id: str,
+    line_id: str,
+    explicit_audio: str | None = None,
+) -> Path | None:
+    """Locate an existing voice clip using explicit override or ``<bot_id>/<line_id>.(wav|ogg)``."""
+    candidates: list[Path] = []
+    if explicit_audio:
+        rel = Path(explicit_audio)
+        candidates.append(rel if rel.is_absolute() else voice_dir / rel)
+    for ext in (".wav", ".ogg"):
+        candidates.append(voice_dir / bot_id / f"{line_id}{ext}")
+        candidates.append(voice_dir / f"{line_id}{ext}")
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
 class SoundManager:
     """Pre-loaded, non-blocking sound player with safe headless fallback."""
 
@@ -221,17 +241,9 @@ class SoundManager:
         explicit_audio: str | None = None,
     ) -> Path | None:
         """Locate an existing voice clip using explicit override or ``<bot_id>/<line_id>.(wav|ogg)``."""
-        candidates: list[Path] = []
-        if explicit_audio:
-            rel = Path(explicit_audio)
-            candidates.append(rel if rel.is_absolute() else self._voice_dir / rel)
-        for ext in (".wav", ".ogg"):
-            candidates.append(self._voice_dir / bot_id / f"{line_id}{ext}")
-            candidates.append(self._voice_dir / f"{line_id}{ext}")
-        for path in candidates:
-            if path.is_file():
-                return path
-        return None
+        return resolve_voice_clip_path(
+            self._voice_dir, bot_id, line_id, explicit_audio=explicit_audio
+        )
 
     def _get_voice_sound(self, path: Path) -> pygame.mixer.Sound | None:
         """Load and cache a voice ``pygame.mixer.Sound`` once; warn once on failure."""

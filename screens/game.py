@@ -865,6 +865,9 @@ class GameScreen(BaseScreen):
         self._player_move_count: int = 0
         self._pending_player_eval_ctx: dict[str, object] | None = None
         self._pending_player_eval_result: PlayerMoveEvaluation | None = None
+        self._pending_bot_move_speech: tuple[int, MoveInfo, int] | None = None
+        self._pending_endgame_speech_event: str | None = None
+        self._endgame_speech_fired: bool = False
         self._current_eco = ""
         self._current_opening = "Starting Position"
         self._cached_material_diff: int = 0
@@ -1887,26 +1890,13 @@ class GameScreen(BaseScreen):
         # Speech bubble state machine (appear -> 5s hold / audio finish -> roll left -> hidden)
         clamped_dt = min(max(0.0, dt), MAX_ANIMATION_DT)
         if self._game_started and self._chat_text and self._chat_text != self._last_bubble_msg:
-            # Support dynamic direct _chat_text updates cleanly through the speech controller
-            was_visible = self._speech.phase == BubblePhase.VISIBLE
+            # Support dynamic direct _chat_text updates cleanly through the speech controller API
             self._last_bubble_msg = self._chat_text
-            custom_line = SpeechLine(
-                id="dynamic_chat",
-                bots=(self._bot_id,),
-                event="DYNAMIC",
-                text=self._chat_text,
-                priority=50,
-            )
-            self._speech._activate_line(
-                custom_line,
+            self._speech.show_custom_text(
+                self._chat_text,
                 auto_dismiss=True,
                 visible_duration=BUBBLE_VISIBLE_DURATION,
             )
-            if was_visible:
-                # Bubble is already open: keep body at 1.0 and animate only the new text
-                self._speech._phase = BubblePhase.VISIBLE
-                self._speech._visible_elapsed = 0.0
-                self._speech._phase_elapsed = BUBBLE_APPEAR_DURATION + BUBBLE_TEXT_DURATION
             self._bubble_text_anim_elapsed = (
                 BUBBLE_TEXT_CHANGE_DURATION if self._reduced_motion else 0.0
             )
@@ -1950,6 +1940,7 @@ class GameScreen(BaseScreen):
                     step = clamped_dt / max(0.01, RESIGN_CONFIRM_ANIM_DURATION)
                     self._resign_confirm_anim = max(0.0, self._resign_confirm_anim - step)
             self._board.update(dt)
+            self._flush_pending_bot_move_speech()
             self._try_execute_premove()
             if self._pending_endgame_popup and not self._board.is_animating:
                 self._pending_endgame_popup = False
@@ -2027,6 +2018,9 @@ class GameScreen(BaseScreen):
         self._pending_requests.clear()
         self._pending_player_eval_ctx = None
         self._pending_player_eval_result = None
+        self._pending_bot_move_speech = None
+        self._pending_endgame_speech_event = None
+        self._endgame_speech_fired = False
 
     # ------------------------------------------------------------------
     # Match lifecycle
@@ -2077,6 +2071,9 @@ class GameScreen(BaseScreen):
         self._player_move_count = 0
         self._pending_player_eval_ctx = None
         self._pending_player_eval_result = None
+        self._pending_bot_move_speech = None
+        self._pending_endgame_speech_event = None
+        self._endgame_speech_fired = False
         self._review_ply = None
         self._hovered_move_ply = None
         self._menu.set_actions(MATCH_ACTIONS)
@@ -2098,7 +2095,7 @@ class GameScreen(BaseScreen):
 
     @property
     def _bot_thinking(self) -> bool:
-        return (
+        return self._is_game_active and (
             self._match_generation in self._pending_requests
             or self._ready_bot_move is not None
         )
@@ -2138,10 +2135,23 @@ class GameScreen(BaseScreen):
         return max(0, total_height - self._moves_rect.height)
 
     def _open_endgame_popup(self) -> None:
-        """Open the Game Over dialog and start its smooth entrance animation."""
+        """Open the Game Over dialog, start its entrance animation, and fire endgame speech."""
         self._board.cancel_annotation_drag()
         self._show_endgame_popup = True
         self._popup_anim_elapsed = 0.0
+        event = self._pending_endgame_speech_event
+        self._pending_endgame_speech_event = None
+        if event is not None and not self._endgame_speech_fired:
+            self._endgame_speech_fired = True
+            fired = self._speech.trigger_event(
+                event,
+                auto_dismiss=False,
+                bypass_cooldown=True,
+                visible_duration=BUBBLE_VISIBLE_DURATION,
+            )
+            if fired is not None:
+                self._chat_text = fired.text
+                self._last_bubble_msg = fired.text
 
     @property
     def popup_entrance_progress(self) -> float:
@@ -2150,17 +2160,30 @@ class GameScreen(BaseScreen):
             return 0.0
         return min(1.0, max(0.0, self._popup_anim_elapsed / DIALOG_ENTRANCE_DURATION))
 
+    def _endgame_speech_event(self, outcome: GameOutcome) -> str | None:
+        """Return the bot speech event ('WIN', 'LOSS', 'DRAW') for *outcome*, or None if silent."""
+        if not outcome.is_over or outcome.status == "resignation":
+            return None
+        if outcome.winner is None:
+            return "DRAW"
+        player_won = (outcome.winner == "white") == (self._player_color == chess.WHITE)
+        return "LOSS" if player_won else "WIN"
+
     def _refresh_result(self) -> None:
-        """Lock the board, pause clocks, stop voice/bubble, and reveal result UI."""
+        """Lock the board, pause clocks, stop stale voice/bubble, and reveal result UI."""
         if self._game is not None and self._game.is_game_over:
             self._close_resign_confirm(immediate=True)
             self._speech.dismiss_immediately()
             self._chat_text = ""
             self._last_bubble_msg = ""
+            self._pending_bot_move_speech = None
             self._pending_player_eval_ctx = None
             self._pending_player_eval_result = None
             self._clock.pause()
-            self._result_text = self._describe_outcome(self._game.outcome)
+            outcome = self._game.outcome
+            self._result_text = self._describe_outcome(outcome)
+            if not self._endgame_speech_fired:
+                self._pending_endgame_speech_event = self._endgame_speech_event(outcome)
             if self._board.is_animating:
                 self._pending_endgame_popup = True
             else:
@@ -2185,14 +2208,38 @@ class GameScreen(BaseScreen):
             return "Nice game! You got me that time."
         return "GG! Want a rematch?"
 
-    def _update_chat_for_move(self, info: MoveInfo) -> None:
-        if info.is_checkmate or self._game is None:
+    def _flush_pending_bot_move_speech(self) -> None:
+        """Fire queued bot board-event speech only after the bot's piece slide lands."""
+        pending = self._pending_bot_move_speech
+        if pending is None or self._board.is_animating:
             return
-        move_ply = len(self._game.move_history)
+        self._pending_bot_move_speech = None
+        gen, info, move_ply = pending
+        if (
+            not self._is_game_active
+            or self._game is None
+            or gen != self._match_generation
+            or move_ply != len(self._game.move_history)
+        ):
+            return
+        self._update_chat_for_move(info, move_ply=move_ply)
+
+    def _update_chat_for_move(
+        self, info: MoveInfo, *, move_ply: int | None = None
+    ) -> None:
+        """Trigger board-event speech ONLY for the bot's own non-ending moves."""
+        if info.is_checkmate or self._game is None or self._game.is_game_over:
+            return
+        bot_color_name = "black" if self._player_color == chess.WHITE else "white"
+        if info.color != bot_color_name:
+            return
+        ply = move_ply if move_ply is not None else len(self._game.move_history)
         event: str | None = None
         if info.is_check:
             event = "CHECK"
-        elif info.is_promotion:
+        elif info.is_promotion and (
+            info.move.promotion == chess.QUEEN or info.promotion_piece == "Q"
+        ):
             event = "PROMOTION"
         elif info.is_capture and info.captured_piece in ("Q", "R"):
             event = "HEAVY_CAPTURE"
@@ -2201,7 +2248,7 @@ class GameScreen(BaseScreen):
         if event is not None:
             fired = self._speech.trigger_event(
                 event,
-                move_ply=move_ply,
+                move_ply=ply,
                 auto_dismiss=True,
                 visible_duration=BUBBLE_VISIBLE_DURATION,
             )
@@ -2796,7 +2843,6 @@ class GameScreen(BaseScreen):
             self._pending_player_eval_ctx = None
             self._pending_player_eval_result = None
         self._sync_move_state(auto_scroll=True)
-        self._update_chat_for_move(info)
         self._refresh_result()
         return True
 
@@ -2990,7 +3036,16 @@ class GameScreen(BaseScreen):
             self._clock.apply_increment(info.color)
         self._board.animate_move(info)
         self._sync_move_state(auto_scroll=True)
-        self._update_chat_for_move(info)
+        if not self._game.is_game_over:
+            self._pending_bot_move_speech = (
+                self._match_generation,
+                info,
+                len(self._game.move_history),
+            )
+            if not self._board.is_animating:
+                self._flush_pending_bot_move_speech()
+        else:
+            self._pending_bot_move_speech = None
         self._refresh_result()
         # Pre-evaluate the resulting human-to-move position silently while human thinks
         self._request_idle_player_pre_eval()

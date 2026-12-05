@@ -378,3 +378,18 @@ def test_generated_voice_clips_exist_and_are_valid_wav() -> None:
                 assert wf.getframerate() == 22050
                 dur = wf.getnframes() / wf.getframerate()
             assert dur >= 0.45, f"Voice clip unexpectedly short ({dur:.2f}s): {wav_path}"
+
+
+def test_selfcheck_verifies_all_resolved_voice_clips(capsys) -> None:
+    """main.run_selfcheck checks every voice-enabled (bot, line) clip including per-bot auto-resolved WAVs."""
+    from main import run_selfcheck
+    from ui.speech_bubble import load_speech_lines
+
+    expected_mappings = sum(
+        len(line.bots) for line in load_speech_lines(force_reload=True) if line.voice_enabled
+    )
+    assert expected_mappings >= 84
+    rc = run_selfcheck(write_log=False)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert f"Voice clips:  OK ({expected_mappings}/{expected_mappings} resolved)" in out

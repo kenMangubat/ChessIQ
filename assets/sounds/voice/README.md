@@ -73,3 +73,21 @@ Per-bot voice-over WAV clips (`22050 Hz`, mono, 16-bit PCM) loaded by `ui/sound_
 | `sick_ken/bot_win.wav` | `sick_ken` | `WIN` | `en` | 1.81s | 2026-11-26 | GG! Want a rematch? |
 | `focus_ken/bot_win.wav` | `focus_ken` | `WIN` | `en` | 1.69s | 2026-11-26 | GG! Want a rematch? |
 | `condition_ken/bot_win.wav` | `condition_ken` | `WIN` | `en` | 1.73s | 2026-11-26 | GG! Want a rematch? |
+| `sick_ken/loss_grabe_maayoha.wav` | `sick_ken` | `LOSS` | `ceb` | 1.98s | 2026-12-05 | Grabe maayoha bossing oy |
+| `focus_ken/loss_grabe_maayoha.wav` | `focus_ken` | `LOSS` | `ceb` | 1.84s | 2026-12-05 | Grabe maayoha bossing oy |
+| `condition_ken/loss_grabe_maayoha.wav` | `condition_ken` | `LOSS` | `ceb` | 1.89s | 2026-12-05 | Grabe maayoha bossing oy |
+| `sick_ken/loss_daog_ka_boss.wav` | `sick_ken` | `LOSS` | `ceb` | 1.60s | 2026-12-05 | Daog ka boss |
+| `focus_ken/loss_daog_ka_boss.wav` | `focus_ken` | `LOSS` | `ceb` | 1.50s | 2026-12-05 | Daog ka boss |
+| `condition_ken/loss_daog_ka_boss.wav` | `condition_ken` | `LOSS` | `ceb` | 1.53s | 2026-12-05 | Daog ka boss |
+| `sick_ken/loss_nice_game_boss.wav` | `sick_ken` | `LOSS` | `fil` | 1.58s | 2026-12-05 | Nice game boss |
+| `focus_ken/loss_nice_game_boss.wav` | `focus_ken` | `LOSS` | `fil` | 1.49s | 2026-12-05 | Nice game boss |
+| `condition_ken/loss_nice_game_boss.wav` | `condition_ken` | `LOSS` | `fil` | 1.51s | 2026-12-05 | Nice game boss |
+| `sick_ken/win_nice_game_boss.wav` | `sick_ken` | `WIN` | `fil` | 1.58s | 2026-12-05 | Nice game boss |
+| `focus_ken/win_nice_game_boss.wav` | `focus_ken` | `WIN` | `fil` | 1.49s | 2026-12-05 | Nice game boss |
+| `condition_ken/win_nice_game_boss.wav` | `condition_ken` | `WIN` | `fil` | 1.51s | 2026-12-05 | Nice game boss |
+| `sick_ken/win_hahaha_napildi.wav` | `sick_ken` | `WIN` | `ceb` | 1.27s | 2026-12-05 | HAHAHA na pildi |
+| `focus_ken/win_hahaha_napildi.wav` | `focus_ken` | `WIN` | `ceb` | 1.19s | 2026-12-05 | HAHAHA na pildi |
+| `condition_ken/win_hahaha_napildi.wav` | `condition_ken` | `WIN` | `ceb` | 1.22s | 2026-12-05 | HAHAHA na pildi |
+| `sick_ken/win_nice_try_boss.wav` | `sick_ken` | `WIN` | `fil` | 1.67s | 2026-12-05 | Nice try boss |
+| `focus_ken/win_nice_try_boss.wav` | `focus_ken` | `WIN` | `fil` | 1.56s | 2026-12-05 | Nice try boss |
+| `condition_ken/win_nice_try_boss.wav` | `condition_ken` | `WIN` | `fil` | 1.60s | 2026-12-05 | Nice try boss |
