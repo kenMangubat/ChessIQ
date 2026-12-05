@@ -42,5 +42,8 @@ class BaseScreen:
         """Return True to handle Esc locally instead of returning to the dashboard."""
         return False
 
+    def on_transition_complete(self) -> None:
+        """Called by App once any entrance screen transition has finished."""
+
     def close(self) -> None:
         """Release resources (threads, processes) when the screen is left."""

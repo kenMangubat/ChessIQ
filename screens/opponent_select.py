@@ -18,7 +18,13 @@ from typing import Any
 import numpy as np
 import pygame
 
-from others.config import ASSETS_DIR, ICON_MASTER_PATH, LOGO_SOURCE_PATH
+from others.config import (
+    ASSETS_DIR,
+    ICON_MASTER_PATH,
+    LOGO_SOURCE_PATH,
+    SYMBOL_FONT_FAMILY,
+    UI_FONT_FAMILY,
+)
 from screens.base_screen import BaseScreen
 from ui.animated_board import MAX_ANIMATION_DT, _load_svg_at_size
 from ui.button import Button
@@ -129,7 +135,7 @@ def _load_modern_font(size: int, weight: str = "regular") -> pygame.font.Font:
     font_path = _FONT_PATH_CACHE[weight]
     if font_path:
         return pygame.font.Font(font_path, size)
-    return pygame.font.SysFont("Segoe UI", size, bold=(weight != "regular"))
+    return pygame.font.SysFont(UI_FONT_FAMILY, size, bold=(weight != "regular"))
 
 
 class OpponentSelectScreen(BaseScreen):
@@ -459,6 +465,11 @@ class OpponentSelectScreen(BaseScreen):
         alpha_arr = pygame.surfarray.pixels_alpha(surf)
         alpha_arr[:, :] = alpha.T
         del alpha_arr
+        if pygame.display.get_surface() is not None:
+            try:
+                surf = surf.convert_alpha()
+            except pygame.error:
+                pass
         cls._glow_cache[key] = surf
         return surf
 
@@ -503,7 +514,7 @@ class OpponentSelectScreen(BaseScreen):
             self._icon_cache[key] = tinted
             return tinted
 
-        fallback = pygame.font.SysFont("Segoe UI Symbol", size).render(
+        fallback = pygame.font.SysFont(SYMBOL_FONT_FAMILY, size).render(
             "♞", True, _EMERALD_PRIMARY
         )
         self._icon_cache[key] = fallback
@@ -761,6 +772,13 @@ class OpponentSelectScreen(BaseScreen):
                         (pad - spread, pad - spread, w + spread * 2, h + spread * 2),
                         border_radius=rad + spread,
                     )
+                if pygame.display.get_surface() is not None:
+                    try:
+                        glass = glass.convert_alpha()
+                        shadow = shadow.convert_alpha()
+                        glow = glow.convert_alpha()
+                    except pygame.error:
+                        pass
                 self._card_fx_cache[fx_key] = (glass, shadow, glow)
 
             self._card_glass_surfs.append(glass)
@@ -946,8 +964,8 @@ class OpponentSelectScreen(BaseScreen):
         clamped_dt = min(max(0.0, dt), MAX_ANIMATION_DT)
         self._time += clamped_dt
 
-        # Smooth card hover micro-interactions (~220ms)
-        step = min(_HOVER_ANIM_SPEED * clamped_dt, 1.0)
+        # Smooth card hover micro-interactions (~220ms, frame-rate independent)
+        step = 1.0 - math.exp(-_HOVER_ANIM_SPEED * clamped_dt)
         for idx, bot in enumerate(_BOTS):
             target = (
                 1.0
@@ -955,6 +973,8 @@ class OpponentSelectScreen(BaseScreen):
                 else 0.0
             )
             self._card_hover_t[idx] += (target - self._card_hover_t[idx]) * step
+            if abs(target - self._card_hover_t[idx]) < 1e-4:
+                self._card_hover_t[idx] = target
         self._sync_scrolled_button_rects()
 
         # Subtle floating ambient light motes

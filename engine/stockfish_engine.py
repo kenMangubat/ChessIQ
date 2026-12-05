@@ -7,12 +7,15 @@ multi-PV candidate move analysis, and reference-level play for calibration.
 
 from __future__ import annotations
 
+import atexit
 from collections.abc import Iterable
 from pathlib import Path
 import subprocess
 import sys
+import threading
 from types import TracebackType
 from typing import Any
+import weakref
 
 import chess
 import chess.engine
@@ -22,6 +25,24 @@ from others.config import ENGINE_DIR, get_stockfish_path
 
 class EngineNotFoundError(FileNotFoundError):
     """Raised when the Stockfish executable binary is not found on disk or PATH."""
+
+
+_ACTIVE_ENGINES: weakref.WeakSet[StockfishEngine] = weakref.WeakSet()
+_ACTIVE_ENGINES_LOCK = threading.Lock()
+
+
+def _cleanup_active_engines() -> None:
+    """Terminate any Stockfish processes still open when the interpreter exits."""
+    with _ACTIVE_ENGINES_LOCK:
+        engines = list(_ACTIVE_ENGINES)
+    for eng in engines:
+        try:
+            eng.stop()
+        except Exception:
+            pass
+
+
+atexit.register(_cleanup_active_engines)
 
 
 class StockfishEngine:
@@ -43,6 +64,7 @@ class StockfishEngine:
         self._current_limit_strength: bool = False
         self._current_uci_elo: int | None = None
         self._current_skill_level: int = 20
+        self._lock = threading.RLock()
 
     @property
     def is_running(self) -> bool:
@@ -86,43 +108,46 @@ class StockfishEngine:
 
     def start(self) -> StockfishEngine:
         """Start the engine process if not already running and apply base options."""
-        if self._engine is None:
-            binary_path = self._resolve_binary_path()
-            try:
-                popen_kwargs: dict[str, Any] = {}
-                if sys.platform == "win32":
-                    popen_kwargs["creationflags"] = (
-                        subprocess.BELOW_NORMAL_PRIORITY_CLASS
-                        | subprocess.CREATE_NO_WINDOW
+        with self._lock:
+            if self._engine is None:
+                binary_path = self._resolve_binary_path()
+                try:
+                    popen_kwargs: dict[str, Any] = {}
+                    if sys.platform == "win32":
+                        popen_kwargs["creationflags"] = (
+                            subprocess.BELOW_NORMAL_PRIORITY_CLASS
+                            | subprocess.CREATE_NO_WINDOW
+                        )
+                    self._engine = chess.engine.SimpleEngine.popen_uci(
+                        str(binary_path), **popen_kwargs
                     )
-                self._engine = chess.engine.SimpleEngine.popen_uci(
-                    str(binary_path), **popen_kwargs
-                )
-            except Exception as exc:
-                raise RuntimeError(
-                    f"Failed to start Stockfish process at {binary_path}: {exc}"
-                ) from exc
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Failed to start Stockfish process at {binary_path}: {exc}"
+                    ) from exc
 
-            self._engine_name = self._engine.id.get("name", "Stockfish")
-            elo_opt = self._engine.options.get("UCI_Elo")
-            if elo_opt is not None:
-                if elo_opt.min is not None:
-                    self._uci_elo_min = int(elo_opt.min)
-                if elo_opt.max is not None:
-                    self._uci_elo_max = int(elo_opt.max)
+                self._engine_name = self._engine.id.get("name", "Stockfish")
+                elo_opt = self._engine.options.get("UCI_Elo")
+                if elo_opt is not None:
+                    if elo_opt.min is not None:
+                        self._uci_elo_min = int(elo_opt.min)
+                    if elo_opt.max is not None:
+                        self._uci_elo_max = int(elo_opt.max)
 
-            init_cfg: dict[str, Any] = {}
-            if "Threads" in self._engine.options:
-                init_cfg["Threads"] = self._threads
-            if "Hash" in self._engine.options:
-                init_cfg["Hash"] = self._hash_mb
-            if init_cfg:
-                self._engine.configure(init_cfg)
+                init_cfg: dict[str, Any] = {}
+                if "Threads" in self._engine.options:
+                    init_cfg["Threads"] = self._threads
+                if "Hash" in self._engine.options:
+                    init_cfg["Hash"] = self._hash_mb
+                if init_cfg:
+                    self._engine.configure(init_cfg)
 
-            self._current_limit_strength = False
-            self._current_uci_elo = None
-            self._current_skill_level = 20
-        return self
+                self._current_limit_strength = False
+                self._current_uci_elo = None
+                self._current_skill_level = 20
+                with _ACTIVE_ENGINES_LOCK:
+                    _ACTIVE_ENGINES.add(self)
+            return self
 
     def _apply_strength_options(
         self,
@@ -159,16 +184,22 @@ class StockfishEngine:
 
     def stop(self) -> None:
         """Shut down the engine process cleanly."""
-        if self._engine is not None:
-            try:
-                self._engine.quit()
-            except Exception:
-                pass
-            finally:
-                self._engine = None
-                self._current_limit_strength = False
-                self._current_uci_elo = None
-                self._current_skill_level = 20
+        with self._lock:
+            eng = self._engine
+            self._engine = None
+            self._current_limit_strength = False
+            self._current_uci_elo = None
+            self._current_skill_level = 20
+            with _ACTIVE_ENGINES_LOCK:
+                _ACTIVE_ENGINES.discard(self)
+            if eng is not None:
+                try:
+                    eng.quit()
+                except Exception:
+                    try:
+                        eng.close()
+                    except Exception:
+                        pass
 
     def analyse_candidates(
         self,
@@ -199,26 +230,27 @@ class StockfishEngine:
             return []
 
         # Ensure engine is running (raises EngineNotFoundError if missing)
-        self.start()
-        assert self._engine is not None
+        with self._lock:
+            self.start()
+            assert self._engine is not None
 
-        effective_multipv = min(max(1, multipv), legal_count)
-        self._apply_strength_options(uci_elo=uci_elo, skill_level=None)
+            effective_multipv = min(max(1, multipv), legal_count)
+            self._apply_strength_options(uci_elo=uci_elo, skill_level=None)
 
-        limit = chess.engine.Limit(
-            time=max(0.01, time_limit) if time_limit > 0 else None,
-            depth=depth,
-        )
-        try:
-            info = self._engine.analyse(
-                board,
-                limit=limit,
-                multipv=effective_multipv,
-                root_moves=root_list,
+            limit = chess.engine.Limit(
+                time=max(0.01, time_limit) if time_limit > 0 else None,
+                depth=depth,
             )
-        except Exception as exc:
-            self.stop()
-            raise RuntimeError(f"Engine analysis failed: {exc}") from exc
+            try:
+                info = self._engine.analyse(
+                    board,
+                    limit=limit,
+                    multipv=effective_multipv,
+                    root_moves=root_list,
+                )
+            except Exception as exc:
+                self.stop()
+                raise RuntimeError(f"Engine analysis failed: {exc}") from exc
 
         info_list = info if isinstance(info, list) else [info]
 
@@ -262,17 +294,18 @@ class StockfishEngine:
         skill_level: int | None = None,
     ) -> chess.Move:
         """Play a single move using Stockfish's own move selector (for reference opponents)."""
-        self.start()
-        assert self._engine is not None
-        self._apply_strength_options(uci_elo=uci_elo, skill_level=skill_level)
-        limit = chess.engine.Limit(
-            time=max(0.005, time_limit) if time_limit > 0 else None,
-            depth=depth,
-        )
-        result = self._engine.play(board, limit=limit)
-        if result.move is None:
-            raise RuntimeError("Stockfish returned no move for non-terminal board.")
-        return result.move
+        with self._lock:
+            self.start()
+            assert self._engine is not None
+            self._apply_strength_options(uci_elo=uci_elo, skill_level=skill_level)
+            limit = chess.engine.Limit(
+                time=max(0.005, time_limit) if time_limit > 0 else None,
+                depth=depth,
+            )
+            result = self._engine.play(board, limit=limit)
+            if result.move is None:
+                raise RuntimeError("Stockfish returned no move for non-terminal board.")
+            return result.move
 
     def __enter__(self) -> StockfishEngine:
         self.start()

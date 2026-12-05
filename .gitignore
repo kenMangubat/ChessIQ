@@ -1,0 +1,35 @@
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Python bytecode & test caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Packaging / build outputs
+dist/
+build/
+
+# Executable binaries (>100 MB GitHub limit & OS-specific)
+*.exe
+engine/stockfish*
+!engine/*.py
+
+# Runtime-generated move logs & training backups
+data/move_logs/
+*.bak_*
+data/*.bak_*
+
+# Raw source media (processed clips live in assets/sounds/)
+assets/chesssound.mp4
+assets/walang kanen buseng.mp3
+
+# OS and editor metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

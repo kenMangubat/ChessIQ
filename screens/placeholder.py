@@ -6,6 +6,7 @@ Used for Opponent Selection and Settings until those screens are implemented.
 
 import pygame
 
+from others.config import UI_FONT_FAMILY
 from screens.base_screen import BaseScreen
 from ui.button import Button
 
@@ -24,9 +25,9 @@ class PlaceholderScreen(BaseScreen):
         super().__init__(screen)
         scale = min(self.width / 1920, self.height / 1080)
 
-        self._font_title = pygame.font.SysFont("Segoe UI", int(48 * scale), bold=True)
-        self._font_hint = pygame.font.SysFont("Segoe UI", int(22 * scale))
-        self._font_btn = pygame.font.SysFont("Segoe UI", int(24 * scale), bold=True)
+        self._font_title = pygame.font.SysFont(UI_FONT_FAMILY, int(48 * scale), bold=True)
+        self._font_hint = pygame.font.SysFont(UI_FONT_FAMILY, int(22 * scale))
+        self._font_btn = pygame.font.SysFont(UI_FONT_FAMILY, int(24 * scale), bold=True)
 
         self._title_surf = self._font_title.render(title, True, _LABEL_COLOR)
         self._hint_surf = self._font_hint.render(

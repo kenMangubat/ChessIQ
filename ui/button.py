@@ -7,6 +7,15 @@ import pygame
 import math
 
 
+def _convert_alpha(surf: pygame.Surface) -> pygame.Surface:
+    if pygame.display.get_surface() is not None:
+        try:
+            return surf.convert_alpha()
+        except pygame.error:
+            return surf
+    return surf
+
+
 class Button:
     """A clickable, animated rectangular button.
 
@@ -110,6 +119,10 @@ class Button:
         self._label_surface: pygame.Surface | None = None
         self._glow_cache_key: tuple[int, int, int, tuple[int, int, int]] | None = None
         self._glow_surface: pygame.Surface | None = None
+        self._scaled_grad_size: tuple[int, int] | None = None
+        self._scaled_grad_surface: pygame.Surface | None = None
+        self._scaled_hover_grad_size: tuple[int, int] | None = None
+        self._scaled_hover_grad_surface: pygame.Surface | None = None
 
     # ------------------------------------------------------------------
     # Public API
@@ -131,19 +144,25 @@ class Button:
         return False
 
     def update(self, dt: float) -> None:
-        """Advance hover / scale animations by *dt* seconds."""
+        """Advance hover / scale animations by *dt* seconds (frame-rate independent)."""
+        clamped = min(max(0.0, float(dt)), 0.05)
+        alpha = 1.0 - math.exp(-self._HOVER_SPEED * clamped)
+
         # smooth hover interpolation
         target = 1.0 if self._hover else 0.0
-        diff = target - self._hover_t
-        self._hover_t += diff * min(self._HOVER_SPEED * dt, 1.0)
+        self._hover_t += (target - self._hover_t) * alpha
+        if abs(target - self._hover_t) < 1e-4:
+            self._hover_t = target
 
         # smooth scale interpolation
-        s_diff = self._target_scale - self._scale
-        self._scale += s_diff * min(self._HOVER_SPEED * dt, 1.0)
+        self._scale += (self._target_scale - self._scale) * alpha
+        if abs(self._target_scale - self._scale) < 1e-4:
+            self._scale = self._target_scale
 
         pressed_target = 1.0 if self._pressed else 0.0
-        pressed_diff = pressed_target - self._pressed_t
-        self._pressed_t += pressed_diff * min(self._HOVER_SPEED * dt, 1.0)
+        self._pressed_t += (pressed_target - self._pressed_t) * alpha
+        if abs(pressed_target - self._pressed_t) < 1e-4:
+            self._pressed_t = pressed_target
 
     def draw(self, surface: pygame.Surface) -> None:
         """Draw the button onto *surface*."""
@@ -179,15 +198,16 @@ class Button:
             glow_rect = draw_rect.inflate(6, 6)
             glow_key = (glow_rect.width, glow_rect.height, radius + 3, self._accent_color)
             if self._glow_cache_key != glow_key or self._glow_surface is None:
-                self._glow_surface = pygame.Surface(
+                glow = pygame.Surface(
                     (glow_rect.width, glow_rect.height), pygame.SRCALPHA
                 )
                 pygame.draw.rect(
-                    self._glow_surface,
+                    glow,
                     (*self._accent_color, 255),
-                    self._glow_surface.get_rect(),
+                    glow.get_rect(),
                     border_radius=radius + 3,
                 )
+                self._glow_surface = _convert_alpha(glow)
                 self._glow_cache_key = glow_key
             self._glow_surface.set_alpha(glow_alpha)
             surface.blit(self._glow_surface, glow_rect.topleft)
@@ -196,14 +216,25 @@ class Button:
         if self._gradient_surface is not None:
             gradient = self._gradient_surface
             if gradient.get_size() != draw_rect.size:
-                gradient = pygame.transform.smoothscale(gradient, draw_rect.size)
+                if self._scaled_grad_size != draw_rect.size or self._scaled_grad_surface is None:
+                    self._scaled_grad_surface = _convert_alpha(
+                        pygame.transform.smoothscale(gradient, draw_rect.size)
+                    )
+                    self._scaled_grad_size = draw_rect.size
+                gradient = self._scaled_grad_surface
             surface.blit(gradient, draw_rect)
             if self._hover_gradient_surface is not None and self._hover_t > 0:
                 hover_gradient = self._hover_gradient_surface
                 if hover_gradient.get_size() != draw_rect.size:
-                    hover_gradient = pygame.transform.smoothscale(
-                        hover_gradient, draw_rect.size
-                    )
+                    if (
+                        self._scaled_hover_grad_size != draw_rect.size
+                        or self._scaled_hover_grad_surface is None
+                    ):
+                        self._scaled_hover_grad_surface = _convert_alpha(
+                            pygame.transform.smoothscale(hover_gradient, draw_rect.size)
+                        )
+                        self._scaled_hover_grad_size = draw_rect.size
+                    hover_gradient = self._scaled_hover_grad_surface
                 hover_gradient.set_alpha(int(255 * self._hover_t))
                 surface.blit(hover_gradient, draw_rect)
         else:
@@ -294,7 +325,7 @@ class Button:
                 shadow_rect,
                 border_radius=radius + spread,
             )
-        return shadow
+        return _convert_alpha(shadow)
 
     # ------------------------------------------------------------------
     # Helpers
@@ -328,7 +359,7 @@ class Button:
                 (inset, y),
                 (width - 1 - inset, y),
             )
-        return gradient
+        return _convert_alpha(gradient)
 
     @staticmethod
     def _lerp_color(

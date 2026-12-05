@@ -10,10 +10,25 @@ from pathlib import Path
 import numpy as np
 import pygame
 
-from others.config import ICON_MASTER_PATH, LOGO_SOURCE_PATH
+from others.config import (
+    ICON_MASTER_PATH,
+    LOGO_SOURCE_PATH,
+    SYMBOL_FONT_FAMILY,
+    UI_FONT_FAMILY,
+)
 from screens.base_screen import BaseScreen
 from ui.button import Button
-from ui.animated_board import AnimatedBoard
+from ui.animated_board import AnimatedBoard, MAX_ANIMATION_DT, ease_progress
+
+
+def _convert_surf(surf: pygame.Surface, *, alpha: bool = True) -> pygame.Surface:
+    """Convert surface to display pixel format when a display surface exists."""
+    if pygame.display.get_surface() is not None:
+        try:
+            return surf.convert_alpha() if alpha else surf.convert()
+        except pygame.error:
+            return surf
+    return surf
 
 
 # ── colour palette (deep charcoal + emerald & cyan accents) ─────────
@@ -59,6 +74,9 @@ class DashboardScreen(BaseScreen):
 
     _logo_raw_cache: dict[Path, pygame.Surface] = {}
     _logo_scaled_cache: dict[tuple[Path, int, int], pygame.Surface] = {}
+    _bg_cache: dict[tuple[int, int, int], pygame.Surface] = {}
+    _glow_cache: dict[int, pygame.Surface] = {}
+    _card_cache: dict[tuple[int, int, int, int], pygame.Surface] = {}
 
     def __init__(self, screen: pygame.Surface) -> None:
         super().__init__(screen)
@@ -71,18 +89,29 @@ class DashboardScreen(BaseScreen):
         self._font_title = self._load_modern_font(max(46, int(66 * scale)), "bold")
         self._font_sub = self._load_modern_font(max(18, int(23 * scale)), "regular")
         self._font_btn = self._make_button_font(max(17, int(17.5 * scale)))
-        self._font_icon = pygame.font.SysFont("Segoe UI Symbol", max(36, int(52 * scale)))
+        self._font_icon = pygame.font.SysFont(SYMBOL_FONT_FAMILY, max(36, int(52 * scale)))
         self._font_ver = self._load_modern_font(max(14, int(16 * scale)), "semibold")
 
-        self._title_surf = self._render_gradient_title("Chess Ken")
-        self._sub_surf = self._font_sub.render("Can you beat me?", True, _SUBTITLE_COLOR)
+        self._title_surf = _convert_surf(self._render_gradient_title("Chess Ken"))
+        self._sub_surf = _convert_surf(self._font_sub.render("Can you beat me?", True, _SUBTITLE_COLOR))
         self._logo_target_size = max(60, int(92 * scale))
         self._icon_surf = self._load_logo_surface(self._logo_target_size)
-        self._icon_shadow = self._make_logo_shadow(self._icon_surf.get_size())
-        self._ver_surf = self._font_ver.render("v0.1", True, (130, 146, 160))
+        self._icon_shadow = _convert_surf(self._make_logo_shadow(self._icon_surf.get_size()))
+        self._ver_surf = _convert_surf(self._font_ver.render("v0.1", True, (130, 146, 160)))
 
-        self._bg = self._make_gradient(self.width, self.height, _BG_TOP, _BG_BOT)
-        self._grid = self._make_grid_overlay(self.width, self.height, scale)
+        # Pre-bake the static faint grid directly into the opaque background once
+        # so draw() avoids a full-screen 1920x1080 software alpha-blend every frame.
+        grid_step = max(48, int(72 * scale))
+        bg_key = (self.width, self.height, grid_step)
+        cached_bg = self._bg_cache.get(bg_key)
+        if cached_bg is None:
+            bg = self._make_gradient(self.width, self.height, _BG_TOP, _BG_BOT)
+            grid = self._make_grid_overlay(self.width, self.height, scale)
+            bg.blit(grid, (0, 0))
+            cached_bg = _convert_surf(bg, alpha=False)
+            self._bg_cache[bg_key] = cached_bg
+        self._bg = cached_bg
+        self._grid = None
         self._anim_board = AnimatedBoard(self.width, self.height, scale)
 
         cx = self.width // 2
@@ -178,9 +207,27 @@ class DashboardScreen(BaseScreen):
         )
         self._buttons = [self._btn_play, self._btn_settings, self._btn_exit]
 
-        self._glow = self._make_glow(int(280 * scale))
+        glow_r = int(280 * scale)
+        if glow_r not in self._glow_cache:
+            self._glow_cache[glow_r] = _convert_surf(self._make_glow(glow_r))
+        self._glow = self._glow_cache[glow_r]
         self._card_padding = max(6, int(8 * scale))
-        self._card_surf = self._make_card(card_w, card_h, self._card_radius, self._card_padding)
+        card_key = (card_w, card_h, self._card_radius, self._card_padding)
+        if card_key not in self._card_cache:
+            self._card_cache[card_key] = _convert_surf(
+                self._make_card(card_w, card_h, self._card_radius, self._card_padding)
+            )
+        self._card_surf = self._card_cache[card_key]
+        self._header_highlight_surf = _convert_surf(
+            pygame.Surface((self._drag_header.width, self._drag_header.height), pygame.SRCALPHA)
+        )
+        pygame.draw.rect(
+            self._header_highlight_surf,
+            (16, 185, 129, 18),
+            self._header_highlight_surf.get_rect(),
+            border_radius=self._card_radius,
+        )
+        self._fade_overlay: pygame.Surface | None = None
         self._drag_offset: tuple[int, int] | None = None
         self._header_hovered = False
 
@@ -249,16 +296,16 @@ class DashboardScreen(BaseScreen):
             button.base_rect.move_ip(dx, dy)
 
     def update(self, dt: float) -> None:
-        self._time += dt
-        self._fade_in = min(self._fade_in + self._FADE_SPEED * dt, 1.0)
-        self._anim_board.update(dt)
+        clamped_dt = min(max(0.0, dt), MAX_ANIMATION_DT)
+        self._time += clamped_dt
+        self._fade_in = min(self._fade_in + self._FADE_SPEED * clamped_dt, 1.0)
+        self._anim_board.update(clamped_dt)
         for btn in self._buttons:
-            btn.update(dt)
+            btn.update(clamped_dt)
 
     def draw(self) -> None:
-        # 1. Dark charcoal background
+        # 1. Dark charcoal background (with pre-baked faint grid)
         self.screen.blit(self._bg, (0, 0))
-        self.screen.blit(self._grid, (0, 0))
 
         # 2 & 3. Animated chessboard & moving chess pieces (Lichess green theme)
         self._anim_board.draw(self.screen)
@@ -278,16 +325,7 @@ class DashboardScreen(BaseScreen):
             (self._card.left - self._card_padding, self._card.top - self._card_padding),
         )
         if self._header_hovered or self._drag_offset is not None:
-            highlight = pygame.Surface(
-                (self._drag_header.width, self._drag_header.height), pygame.SRCALPHA
-            )
-            pygame.draw.rect(
-                highlight,
-                (16, 185, 129, 18),
-                highlight.get_rect(),
-                border_radius=self._card_radius,
-            )
-            self.screen.blit(highlight, self._drag_header.topleft)
+            self.screen.blit(self._header_highlight_surf, self._drag_header.topleft)
             grip_color = (87, 211, 165)
             grip_y = self._drag_header.top + int(14 * self._scale)
             grip_width = int(38 * self._scale)
@@ -324,9 +362,16 @@ class DashboardScreen(BaseScreen):
         )
 
         if self._fade_in < 1.0:
-            overlay = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
-            overlay.fill((0, 0, 0, int(255 * (1.0 - self._fade_in))))
-            self.screen.blit(overlay, (0, 0))
+            if self._fade_overlay is None or self._fade_overlay.get_size() != (self.width, self.height):
+                self._fade_overlay = _convert_surf(
+                    pygame.Surface((self.width, self.height)), alpha=False
+                )
+                self._fade_overlay.fill((0, 0, 0))
+            fade_eased = ease_progress(self._fade_in, "ease_out_cubic")
+            self._fade_overlay.set_alpha(int(255 * (1.0 - fade_eased)))
+            self.screen.blit(self._fade_overlay, (0, 0))
+        elif self._fade_overlay is not None:
+            self._fade_overlay = None
 
     # ------------------------------------------------------------------
     # Private helpers
@@ -367,14 +412,14 @@ class DashboardScreen(BaseScreen):
                 path = pygame.font.match_font(family, bold=True)
                 if path:
                     return pygame.font.Font(path, size)
-            return pygame.font.SysFont("Segoe UI", size, bold=True)
+            return pygame.font.SysFont(UI_FONT_FAMILY, size, bold=True)
 
         if weight == "semibold":
             for family in ("Plus Jakarta Sans SemiBold", "Manrope SemiBold", "Segoe UI Semibold", "Segoe UI"):
                 path = pygame.font.match_font(family)
                 if path:
                     return pygame.font.Font(path, size)
-            return pygame.font.SysFont("Segoe UI", size, bold=True)
+            return pygame.font.SysFont(UI_FONT_FAMILY, size, bold=True)
 
         for family in ("Plus Jakarta Sans", "Manrope", "Segoe UI"):
             path = pygame.font.match_font(family)
@@ -384,7 +429,7 @@ class DashboardScreen(BaseScreen):
                     if alt.is_file():
                         return pygame.font.Font(str(alt), size)
                 return pygame.font.Font(path, size)
-        return pygame.font.SysFont("Segoe UI", size)
+        return pygame.font.SysFont(UI_FONT_FAMILY, size)
 
     def _render_gradient_title(self, text: str) -> pygame.Surface:
         """Render the menu title with a clean emerald-to-cyan gradient."""

@@ -55,7 +55,7 @@ After implementation:
 ## Architecture
 
 - Follow the existing folder structure and never add folders without asking.
-- **Never place new files in the repository root.** `main.py` is the only file allowed at the repository root. If a task genuinely requires creating an extra, helper, script, or miscellaneous file that does not belong in `assets/`, `bots/`, `calibration/`, `chess_logic/`, `data/`, `engine/`, `screens/`, `style/`, `sets/`, `tests/`, or `ui/`, it MUST be placed inside `others/`.
+- **Never place new files in the repository root.** `main.py` is the only code file allowed at the repository root (exception: standard Git config files `.gitignore` and `.gitattributes` are allowed at the root). If a task genuinely requires creating an extra, helper, script, or miscellaneous file that does not belong in `assets/`, `bots/`, `calibration/`, `chess_logic/`, `data/`, `engine/`, `screens/`, `style/`, `sets/`, `tests/`, or `ui/`, it MUST be placed inside `others/`.
 - Every screen is a class inheriting from BaseScreen in screens/base_screen.py; main.py holds the App class and screen manager.
 - Build one phase at a time; do not implement anything outside the current task.
 - Do not add features or settings not explicitly requested; do not assume unspecified parts.

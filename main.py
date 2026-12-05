@@ -6,21 +6,38 @@ loop.  All UI / drawing logic lives in the individual screen classes.
 
 from collections import deque
 import ctypes
+import datetime
 import importlib.metadata
+import json
 import logging
+import os
+from pathlib import Path
 import platform
+import subprocess
 import sys
 import time
 import pygame
 
 from others.config import (
     ASSETS_DIR,
+    BASE_DIR,
+    BG_MUSIC_PATH,
     BOOK_DB_PATH,
     ENGINE_DIR,
+    ICON_ICO_PATH,
     ICON_MASTER_PATH,
+    IS_FROZEN,
     LOGO_SOURCE_PATH,
+    MONO_FONT_FAMILY,
+    OPENINGS_TSV_PATH,
+    PROVENANCE_LOG_DIR,
+    SOUNDS_DIR,
+    SPEECH_LINES_PATH,
     STYLE_PROFILE_PATH,
+    UI_FONT_FAMILY,
+    VOICE_DIR,
     get_stockfish_path,
+    get_user_data_dir,
 )
 from screens.dashboard import DashboardScreen
 from screens.game import GameScreen
@@ -31,9 +48,27 @@ from ui.sound_manager import SoundManager
 # ── constants ────────────────────────────────────────────────────────
 FPS = 60
 WINDOW_TITLE = "Chess Ken"
+SCREEN_TRANSITION_DURATION: float = 0.20  # smooth 200ms cross-fade between screens
 _REQUIRED_PIECE_SVGS = (
     "wK.svg", "wQ.svg", "wR.svg", "wB.svg", "wN.svg", "wP.svg",
     "bK.svg", "bQ.svg", "bR.svg", "bB.svg", "bN.svg", "bP.svg",
+)
+_REQUIRED_UI_ASSETS = (
+    "gamelogo.png",
+    "icons/chessken_master.png",
+    "icons/chessken.ico",
+    "sickken.png",
+    "focusken.png",
+    "conditionken.jpg",
+    "new_bot.jpg",
+    "timecontrol.png",
+    "philippine.png",
+    "bullet.jpg",
+    "blitz.webp",
+    "rapid.png",
+    "resign.png",
+    "restart.jpg",
+    "newgame",
 )
 
 logger = logging.getLogger("chessiq.startup")
@@ -154,6 +189,235 @@ def _run_startup_self_check() -> list[str]:
     return warnings
 
 
+def _probe_stockfish_binary() -> tuple[str, str]:
+    """Probe Stockfish availability and executability without altering game state.
+
+    Returns ``(status, detail)`` where status is one of:
+    ``"ok"``, ``"missing"``, ``"not_executable"``, ``"wrong_arch"``, or ``"error"``.
+    """
+    sf_path = get_stockfish_path()
+    if sf_path is None:
+        if ENGINE_DIR.is_dir():
+            for cand in sorted(ENGINE_DIR.glob("stockfish*")):
+                if cand.is_file() and cand.suffix.lower() in (".exe", ""):
+                    if sys.platform != "win32" and not os.access(cand, os.X_OK):
+                        return (
+                            "not_executable",
+                            f"{cand} exists but is missing execute permission (run: chmod +x '{cand}')",
+                        )
+        return (
+            "missing",
+            f"No Stockfish binary found in {ENGINE_DIR} or PATH",
+        )
+
+    if sys.platform != "win32" and not os.access(sf_path, os.X_OK):
+        return (
+            "not_executable",
+            f"{sf_path} is not executable (run: chmod +x '{sf_path}')",
+        )
+
+    popen_kwargs: dict[str, object] = {
+        "input": "uci\ncompiler\nquit\n",
+        "capture_output": True,
+        "text": True,
+        "timeout": 5.0,
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    try:
+        proc = subprocess.run([str(sf_path)], **popen_kwargs)  # type: ignore[arg-type]
+    except PermissionError as exc:
+        return ("error", f"{sf_path} permission/AV blocked: {exc}")
+    except OSError as exc:
+        winerr = getattr(exc, "winerror", None)
+        if winerr in (193, 216) or getattr(exc, "errno", None) == 8:
+            return ("wrong_arch", f"{sf_path} incompatible CPU/OS executable ({exc})")
+        return ("error", f"{sf_path} failed to launch: {exc}")
+    except subprocess.TimeoutExpired:
+        return ("error", f"{sf_path} timed out during UCI handshake")
+
+    # Windows STATUS_ILLEGAL_INSTRUCTION (0xC000001D / -1073741795) or POSIX SIGILL (-4 / 132)
+    if proc.returncode in (-1073741795, 3221225501, -4, 132):
+        return (
+            "wrong_arch",
+            f"{sf_path} exited with illegal instruction (code {proc.returncode}); CPU may lack SSE4.1/POPCNT",
+        )
+
+    out_lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    has_uciok = any(line == "uciok" for line in out_lines)
+    if proc.returncode != 0 or not has_uciok:
+        return (
+            "error",
+            f"{sf_path} failed UCI probe (exit={proc.returncode}, uciok={has_uciok})",
+        )
+
+    id_name = next((line[8:] for line in out_lines if line.startswith("id name ")), "Stockfish")
+    comp_arch = next(
+        (line.split(":", 1)[1].strip() for line in out_lines if "Compilation architecture" in line),
+        "unknown",
+    )
+    return ("ok", f"{sf_path} | {id_name} ({comp_arch})")
+
+
+def run_selfcheck(*, write_log: bool = True, log_dir: Path | None = None) -> int:
+    """Run non-interactive environment diagnostics, write selfcheck.log, and return exit code."""
+    from calibration.build_book import query_book_moves
+    from ui.sound_manager import SOUND_NAMES
+
+    lines: list[str] = []
+    critical_failures: list[str] = []
+
+    def emit(line: str) -> None:
+        lines.append(line)
+        print(line)
+
+    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    emit("=== ChessIQ Self-Check ===")
+    emit(f"Timestamp:    {stamp}")
+    emit(f"OS / Arch:    {platform.platform()} | {sys.platform} | {platform.machine()}")
+    emit(f"Mode:         {'frozen' if IS_FROZEN else 'source'}")
+    emit(f"BASE_DIR:     {BASE_DIR}")
+    emit(f"ENGINE_DIR:   {ENGINE_DIR}")
+    emit(f"Logs Dir:     {PROVENANCE_LOG_DIR}")
+
+    is_ce = bool(getattr(pygame, "IS_CE", False))
+    pkg_label = "pygame-ce" if is_ce else "pygame (PLAIN - SVG pieces require pygame-ce)"
+    sdl_ver = ".".join(str(x) for x in pygame.version.SDL)
+    try:
+        chess_ver = importlib.metadata.version("chess")
+    except importlib.metadata.PackageNotFoundError:
+        chess_ver = "unknown"
+    try:
+        numpy_ver = importlib.metadata.version("numpy")
+    except importlib.metadata.PackageNotFoundError:
+        numpy_ver = "unknown"
+    emit(f"Python:       {platform.python_version()}")
+    emit(f"Pygame:       {pkg_label} {pygame.version.ver} (SDL {sdl_ver})")
+    emit(f"Libraries:    python-chess/chess {chess_ver} | numpy {numpy_ver}")
+    if not is_ce:
+        critical_failures.append("Plain 'pygame' active instead of 'pygame-ce'")
+
+    # Stockfish probe
+    sf_status, sf_detail = _probe_stockfish_binary()
+    emit(f"Stockfish:    [{sf_status.upper()}] {sf_detail}")
+    if sf_status != "ok":
+        critical_failures.append(f"Stockfish {sf_status}: {sf_detail}")
+
+    # Audio status (safe headless check)
+    audio_status = "unavailable (silent fallback)"
+    mixer_inited_here = False
+    try:
+        if pygame.mixer.get_init() is None:
+            pygame.mixer.init()
+            mixer_inited_here = pygame.mixer.get_init() is not None
+        init_info = pygame.mixer.get_init()
+        if init_info is not None:
+            freq, fmt, chans = init_info
+            audio_status = f"OK ({freq} Hz, format={fmt}, channels={chans})"
+    except pygame.error as exc:
+        audio_status = f"unavailable ({exc}; game runs silently)"
+    finally:
+        if mixer_inited_here:
+            try:
+                pygame.mixer.quit()
+            except Exception:
+                pass
+    emit(f"Audio:        {audio_status}")
+
+    # Display info (without leaving a game window open)
+    disp_inited_here = False
+    try:
+        if not pygame.display.get_init():
+            pygame.display.init()
+            disp_inited_here = True
+        driver = pygame.display.get_driver()
+        desktop_sizes = (
+            pygame.display.get_desktop_sizes()
+            if hasattr(pygame.display, "get_desktop_sizes")
+            else []
+        )
+        emit(f"Display:      driver={driver} | desktops={desktop_sizes}")
+    except pygame.error as exc:
+        emit(f"Display:      unavailable ({exc})")
+    finally:
+        if disp_inited_here:
+            try:
+                pygame.display.quit()
+            except Exception:
+                pass
+
+    # Runtime file checks
+    missing_files: list[str] = []
+    for svg_name in _REQUIRED_PIECE_SVGS:
+        if not (ASSETS_DIR / svg_name).is_file():
+            missing_files.append(f"assets/{svg_name}")
+    for rel_asset in _REQUIRED_UI_ASSETS:
+        if not (ASSETS_DIR / rel_asset).is_file():
+            missing_files.append(f"assets/{rel_asset}")
+    if not BG_MUSIC_PATH.is_file():
+        missing_files.append("assets/sounds/bg_music.ogg")
+    for cue in SOUND_NAMES:
+        if not (SOUNDS_DIR / f"{cue}.wav").is_file():
+            missing_files.append(f"assets/sounds/{cue}.wav")
+    for req_data in (BOOK_DB_PATH, STYLE_PROFILE_PATH, OPENINGS_TSV_PATH, SPEECH_LINES_PATH):
+        if not req_data.is_file():
+            missing_files.append(f"data/{req_data.name}")
+
+    # Check voice clips referenced in speech_lines.json
+    missing_voices: list[str] = []
+    if SPEECH_LINES_PATH.is_file():
+        try:
+            sl_raw = json.loads(SPEECH_LINES_PATH.read_text(encoding="utf-8"))
+            for item in sl_raw.get("lines", []):
+                aud = item.get("audio")
+                if aud and not (VOICE_DIR / aud).is_file():
+                    missing_voices.append(f"assets/sounds/voice/{aud}")
+        except Exception as exc:
+            critical_failures.append(f"Invalid speech_lines.json: {exc}")
+
+    # Read-only SQLite opening book probe
+    book_status = "missing"
+    if BOOK_DB_PATH.is_file():
+        try:
+            book_moves = query_book_moves(
+                "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -",
+                side="white",
+                tier="focus",
+                db_path=BOOK_DB_PATH,
+            )
+            book_status = f"OK (read-only query returned {len(book_moves)} opening move(s))"
+        except Exception as exc:
+            book_status = f"ERROR ({exc})"
+            critical_failures.append(f"Book DB query failed: {exc}")
+    emit(f"Book DB:      {book_status}")
+
+    if missing_files:
+        emit(f"Missing files ({len(missing_files)}): {', '.join(missing_files[:12])}")
+        critical_failures.append(f"{len(missing_files)} required runtime file(s) missing")
+    else:
+        emit("Runtime files: OK (all required SVGs, UI assets, SFX, and data files present)")
+
+    if missing_voices:
+        emit(f"Voice clips:  WARNING ({len(missing_voices)} missing; bubbles will show silently)")
+    else:
+        emit("Voice clips:  OK")
+
+    overall = "PASS" if not critical_failures else f"FAIL ({len(critical_failures)} issue(s))"
+    emit(f"Overall:      {overall}")
+
+    if write_log:
+        target_dir = log_dir if log_dir is not None else get_user_data_dir()
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            log_path = target_dir / "selfcheck.log"
+            log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            print(f"Log written:  {log_path}")
+        except OSError as exc:
+            print(f"Log warning:  could not write selfcheck.log to {target_dir}: {exc}")
+
+    return 0 if not critical_failures else 1
+
+
 class _PerfOverlay:
     """Lightweight F3-toggleable frame-time overlay (disabled by default)."""
 
@@ -163,6 +427,7 @@ class _PerfOverlay:
     def __init__(self) -> None:
         self.visible: bool = False
         self._samples_ms: deque[float] = deque(maxlen=self._WINDOW_SAMPLES)
+        self._cpu_samples_ms: deque[float] = deque(maxlen=self._WINDOW_SAMPLES)
         self._font: pygame.font.Font | None = None
         self._bg: pygame.Surface | None = None
         self._lines: list[pygame.Surface] = []
@@ -173,12 +438,23 @@ class _PerfOverlay:
         if self.visible:
             self._last_refresh = 0.0
 
-    def record(self, frame_ms: float) -> None:
+    def record(self, frame_ms: float, cpu_ms: float | None = None) -> None:
         self._samples_ms.append(frame_ms)
+        if cpu_ms is not None:
+            self._cpu_samples_ms.append(cpu_ms)
 
     def stats(self) -> dict[str, float]:
         if not self._samples_ms:
-            return {"fps": 0.0, "last": 0.0, "avg": 0.0, "p95": 0.0, "p99": 0.0, "worst": 0.0}
+            return {
+                "fps": 0.0,
+                "last": 0.0,
+                "avg": 0.0,
+                "p95": 0.0,
+                "p99": 0.0,
+                "worst": 0.0,
+                "cpu_avg": 0.0,
+                "cpu_p95": 0.0,
+            }
         ordered = sorted(self._samples_ms)
         n = len(ordered)
         avg = sum(ordered) / n
@@ -187,19 +463,35 @@ class _PerfOverlay:
         p99 = ordered[min(n - 1, int(n * 0.99))]
         worst = ordered[-1]
         fps = 1000.0 / avg if avg > 0.0 else 0.0
-        return {"fps": fps, "last": last, "avg": avg, "p95": p95, "p99": p99, "worst": worst}
+        if self._cpu_samples_ms:
+            c_ord = sorted(self._cpu_samples_ms)
+            cpu_avg = sum(c_ord) / len(c_ord)
+            cpu_p95 = c_ord[min(len(c_ord) - 1, int(len(c_ord) * 0.95))]
+        else:
+            cpu_avg, cpu_p95 = avg, p95
+        return {
+            "fps": fps,
+            "last": last,
+            "avg": avg,
+            "p95": p95,
+            "p99": p99,
+            "worst": worst,
+            "cpu_avg": cpu_avg,
+            "cpu_p95": cpu_p95,
+        }
 
     def draw(self, surface: pygame.Surface) -> None:
         if not self.visible:
             return
         if self._font is None:
-            self._font = pygame.font.SysFont("Consolas", 14, bold=True)
+            self._font = pygame.font.SysFont(MONO_FONT_FAMILY, 14, bold=True)
         now = time.perf_counter()
         if not self._lines or (now - self._last_refresh) >= self._REFRESH_INTERVAL:
             self._last_refresh = now
             s = self.stats()
             texts = (
                 f"FPS:   {s['fps']:5.1f}",
+                f"CPU:   {s['cpu_avg']:5.2f} ms (P95 {s['cpu_p95']:4.2f})",
                 f"Last:  {s['last']:5.2f} ms",
                 f"Avg:   {s['avg']:5.2f} ms",
                 f"P95:   {s['p95']:5.2f} ms",
@@ -256,8 +548,8 @@ class _StartupWarningBanner:
         if self._font is None or self._cached_size != (sw, sh):
             self._cached_size = (sw, sh)
             scale = min(sw / 1280, sh / 720)
-            self._font = pygame.font.SysFont("Segoe UI", max(14, int(16 * scale)), bold=True)
-            self._hint_font = pygame.font.SysFont("Segoe UI", max(11, int(12 * scale)))
+            self._font = pygame.font.SysFont(UI_FONT_FAMILY, max(14, int(16 * scale)), bold=True)
+            self._hint_font = pygame.font.SysFont(UI_FONT_FAMILY, max(11, int(12 * scale)))
             self._lines = [
                 self._font.render(msg, True, (254, 243, 199)) for msg in self.warnings
             ]
@@ -303,8 +595,16 @@ class App:
         pygame.init()
         _set_window_icon()
 
-        # full-screen display (uses physical pixels when DPI awareness is active)
-        self.screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+        # full-screen display (uses physical pixels when DPI awareness is active);
+        # prefer vsync when supported by the video driver, falling back cleanly.
+        try:
+            self.screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN, vsync=1)
+        except pygame.error:
+            try:
+                self.screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+            except pygame.error as exc:
+                logger.warning("Fullscreen mode unavailable (%s); falling back to 1280x720 window.", exc)
+                self.screen = pygame.display.set_mode((1280, 720))
         pygame.display.set_caption(WINDOW_TITLE)
         pygame.mouse.set_visible(True)
 
@@ -331,6 +631,7 @@ class App:
                 self._get_selected_opponent(),
                 premove_enabled=self._premove_enabled,
                 sound_manager=self._sound_manager,
+                defer_greeting=True,
             ),
             "settings": lambda: SettingsScreen(
                 self.screen,
@@ -342,9 +643,15 @@ class App:
             ),
         }
 
+        self._transition_surf: pygame.Surface | None = None
+        self._transition_elapsed: float = 0.0
+        self._transition_active: bool = False
+        self._has_drawn_frame: bool = False
+
         self._current_screen = self._screen_factories["dashboard"]()
-        # Pre-decode opponent portraits off the main thread while on the Dashboard
+        # Pre-decode opponent & match-setup assets off the main thread while on the Dashboard
         OpponentSelectScreen.preload_assets()
+        GameScreen.preload_assets()
 
     # ------------------------------------------------------------------
     # Main loop
@@ -354,7 +661,9 @@ class App:
         """Run the fixed-FPS application loop until exit."""
         while self.running:
             frame_start = time.perf_counter()
-            dt = self.clock.tick(FPS) / 1000.0
+            raw_dt = self.clock.tick(FPS) / 1000.0
+            dt = min(raw_dt, 0.1)
+            work_start = time.perf_counter()
 
             # collect events once per frame
             events = pygame.event.get()
@@ -371,19 +680,45 @@ class App:
                     continue
                 filtered_events.append(event)
 
-            # delegate to current screen
-            self._current_screen.handle_events(filtered_events)
+            # delegate to current screen (hold clicks briefly during screen cross-fade,
+            # while still forwarding window resize events so layout never goes stale)
+            if self._transition_active:
+                resize_events = [e for e in filtered_events if e.type == pygame.VIDEORESIZE]
+                if resize_events:
+                    self._current_screen.handle_events(resize_events)
+                    self._transition_surf = None
+            else:
+                self._current_screen.handle_events(filtered_events)
             self._current_screen.update(dt)
             self._current_screen.draw()
+            self._has_drawn_frame = True
+
+            if self._transition_active:
+                self._transition_elapsed += min(dt, 0.05)
+                t = min(1.0, self._transition_elapsed / max(SCREEN_TRANSITION_DURATION, 1e-6))
+                eased = 1.0 - (1.0 - t) ** 3
+                if self._transition_surf is not None and eased < 0.999:
+                    alpha = max(0, min(255, round(255 * (1.0 - eased))))
+                    if alpha > 0:
+                        self._transition_surf.set_alpha(alpha)
+                        self.screen.blit(self._transition_surf, (0, 0))
+                if t >= 1.0:
+                    self._transition_active = False
+                    self._current_screen.on_transition_complete()
+
             self._warning_banner.draw(self.screen)
             self._perf_overlay.draw(self.screen)
 
             # check for navigation request
-            if self._current_screen.next_screen is not None:
+            if not self._transition_active and self._current_screen.next_screen is not None:
                 self._navigate(self._current_screen.next_screen)
 
             pygame.display.flip()
-            self._perf_overlay.record((time.perf_counter() - frame_start) * 1000.0)
+            now = time.perf_counter()
+            self._perf_overlay.record(
+                (now - frame_start) * 1000.0,
+                cpu_ms=(now - work_start) * 1000.0,
+            )
   
         self._shutdown()
 
@@ -408,6 +743,21 @@ class App:
                 "game" if isinstance(self._current_screen, GameScreen) else "dashboard"
             )
 
+        # Snapshot outgoing screen for a smooth cross-fade into the incoming screen
+        if self._has_drawn_frame:
+            size = self.screen.get_size()
+            if self._transition_surf is None or self._transition_surf.get_size() != size:
+                try:
+                    self._transition_surf = pygame.Surface(size).convert()
+                except pygame.error:
+                    self._transition_surf = pygame.Surface(size)
+            self._transition_surf.set_alpha(255)
+            self._transition_surf.blit(self.screen, (0, 0))
+            self._transition_elapsed = 0.0
+            self._transition_active = True
+        else:
+            self._transition_active = False
+
         factory = self._screen_factories.get(target)
         self._current_screen.close()
         if factory is not None:
@@ -418,7 +768,12 @@ class App:
             resolved_target = "dashboard"
             self._current_screen = self._screen_factories["dashboard"]()
 
+        if not self._transition_active:
+            self._current_screen.on_transition_complete()
+
         self._sync_menu_music(resolved_target)
+        # Absorb screen construction time so the first cross-fade frame starts smoothly
+        self.clock.tick()
 
     def _should_play_menu_music(self, screen_name: str) -> bool:
         """Menu music plays on main menu screens and stops for time-control/match."""
@@ -446,8 +801,10 @@ class App:
         self._sound_manager.set_volume(volume / 100.0)
 
     def _set_premove_enabled(self, enabled: bool) -> None:
-        """Keep the premove setting across screens."""
+        """Keep the premove setting across screens and clear queued premoves if disabled."""
         self._premove_enabled = bool(enabled)
+        if isinstance(self._current_screen, GameScreen):
+            self._current_screen.set_premove_enabled(self._premove_enabled)
 
     # ------------------------------------------------------------------
     # Shutdown
@@ -463,5 +820,7 @@ class App:
 
 # ── run ──────────────────────────────────────────────────────────────
 if __name__ == "__main__":
+    if "--selfcheck" in sys.argv[1:]:
+        raise SystemExit(run_selfcheck())
     App().run()
   

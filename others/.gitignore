@@ -4,25 +4,31 @@ venv/
 ENV/
 env/
 
-# Python bytecode & cache
+# Python bytecode & test caches
 __pycache__/
 *.py[cod]
 *$py.class
 .pytest_cache/
 
-# Executable binaries (>100MB limit on GitHub & OS-specific)
+# Packaging / build outputs
+dist/
+build/
+
+# Executable binaries (>100 MB GitHub limit & OS-specific)
 *.exe
-engine/stockfish.exe
+engine/stockfish*
+!engine/*.py
 
-# Raw source media (extracted/clipped WAV clips live in assets/sounds/)
-assets/chesssound.mp4
-assets/walang kanen buseng.mp3
-
-# Retraining and DB backups
+# Runtime-generated move logs & training backups
+data/move_logs/
 *.bak_*
 data/*.bak_*
 
-# OS and Editor metadata
+# Raw source media (processed clips live in assets/sounds/)
+assets/chesssound.mp4
+assets/walang kanen buseng.mp3
+
+# OS and editor metadata
 .DS_Store
 Thumbs.db
 .vscode/

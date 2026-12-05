@@ -78,6 +78,19 @@ class ChessGame:
         self._captured_by_black: list[str] = []
         # Set by resign() / agree_draw(); overrides board-derived outcome.
         self._custom_outcome: GameOutcome | None = None
+        # Fingerprint-keyed cache avoids replaying move_stack 6x/frame in UI loops.
+        self._status_cache_key: tuple[int, object, int, int] | None = None
+        self._cached_is_game_over: bool | None = None
+        self._cached_outcome: GameOutcome | None = None
+
+    def _board_status_fingerprint(self) -> tuple[int, object, int, int]:
+        """Cheap O(1) fingerprint that changes whenever board state or custom outcome changes."""
+        return (
+            len(self._board.move_stack),
+            self._board._transposition_key(),
+            self._board.halfmove_clock,
+            id(self._custom_outcome),
+        )
 
     # ------------------------------------------------------------------
     # Properties
@@ -177,85 +190,97 @@ class ChessGame:
     def is_game_over(self) -> bool:
         """True if the game is over (by checkmate, stalemate, insufficient material,
         claimable draw, resignation, or agreed draw)."""
-        return self._custom_outcome is not None or self._board.is_game_over(claim_draw=True)
+        if self._custom_outcome is not None:
+            return True
+        fp = self._board_status_fingerprint()
+        if self._status_cache_key == fp and self._cached_is_game_over is not None:
+            return self._cached_is_game_over
+        over = self._board.is_game_over(claim_draw=True)
+        if self._status_cache_key != fp:
+            self._status_cache_key = fp
+            self._cached_outcome = None
+        self._cached_is_game_over = over
+        return over
 
     @property
     def outcome(self) -> GameOutcome:
         """Evaluate the current status and outcome of the game."""
         if self._custom_outcome is not None:
             return self._custom_outcome
+        fp = self._board_status_fingerprint()
+        if self._status_cache_key == fp and self._cached_outcome is not None:
+            return self._cached_outcome
 
         if self._board.is_checkmate():
             winner = "black" if self._board.turn == chess.WHITE else "white"
-            return GameOutcome(
+            result = GameOutcome(
                 is_over=True,
                 status="checkmate",
                 winner=winner,
                 termination="Checkmate",
                 description=f"Checkmate — {winner.capitalize()} wins!",
             )
-
-        if self._board.is_stalemate():
-            return GameOutcome(
+        elif self._board.is_stalemate():
+            result = GameOutcome(
                 is_over=True,
                 status="stalemate",
                 winner=None,
                 termination="Stalemate",
                 description="Draw by stalemate.",
             )
-
-        if self._board.is_insufficient_material():
-            return GameOutcome(
+        elif self._board.is_insufficient_material():
+            result = GameOutcome(
                 is_over=True,
                 status="insufficient_material",
                 winner=None,
                 termination="Insufficient Material",
                 description="Draw by insufficient material.",
             )
-
-        if self._board.is_seventyfive_moves():
-            return GameOutcome(
+        elif self._board.is_seventyfive_moves():
+            result = GameOutcome(
                 is_over=True,
                 status="seventyfive_moves",
                 winner=None,
                 termination="75-Move Rule",
                 description="Draw by 75-move rule.",
             )
-
-        if self._board.is_fivefold_repetition():
-            return GameOutcome(
+        elif self._board.is_fivefold_repetition():
+            result = GameOutcome(
                 is_over=True,
                 status="fivefold_repetition",
                 winner=None,
                 termination="Fivefold Repetition",
                 description="Draw by fivefold repetition.",
             )
-
-        if self._board.can_claim_threefold_repetition():
-            return GameOutcome(
+        elif self._board.can_claim_threefold_repetition():
+            result = GameOutcome(
                 is_over=True,
                 status="threefold_repetition",
                 winner=None,
                 termination="Threefold Repetition",
                 description="Draw can be claimed by threefold repetition.",
             )
-
-        if self._board.can_claim_fifty_moves():
-            return GameOutcome(
+        elif self._board.can_claim_fifty_moves():
+            result = GameOutcome(
                 is_over=True,
                 status="fifty_moves",
                 winner=None,
                 termination="50-Move Rule",
                 description="Draw can be claimed by 50-move rule.",
             )
+        else:
+            result = GameOutcome(
+                is_over=False,
+                status="ongoing",
+                winner=None,
+                termination=None,
+                description=f"Ongoing — {self.turn.capitalize()} to move.",
+            )
 
-        return GameOutcome(
-            is_over=False,
-            status="ongoing",
-            winner=None,
-            termination=None,
-            description=f"Ongoing — {self.turn.capitalize()} to move.",
-        )
+        self._status_cache_key = fp
+        self._cached_outcome = result
+        self._cached_is_game_over = result.is_over
+        return result
 
     @property
     def move_history(self) -> list[MoveInfo]:

@@ -43,7 +43,12 @@ from calibration.style_analyzer import (
     load_style_profile,
     score_legal_moves_style,
 )
-from others.config import BOOK_DB_PATH, PROVENANCE_LOG_DIR, STYLE_PROFILE_PATH
+from others.config import (
+    BOOK_DB_PATH,
+    PROVENANCE_LOG_DIR,
+    STYLE_PROFILE_PATH,
+    get_user_data_dir,
+)
 from engine.stockfish_engine import EngineNotFoundError, StockfishEngine
 from ui.speech_bubble import get_greeting_text
 
@@ -373,7 +378,16 @@ class KenBot:
         if not self.log_provenance:
             return
         try:
-            self._provenance_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                self._provenance_dir.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                fallback_dir = get_user_data_dir() / "move_logs"
+                if self._provenance_dir != fallback_dir:
+                    self._provenance_dir = fallback_dir
+                    self._session_log_path = None
+                    self._provenance_dir.mkdir(parents=True, exist_ok=True)
+                else:
+                    raise
             if (
                 self._session_log_path is None
                 or (
@@ -892,6 +906,8 @@ class PlayerMoveEvaluation:
     player_move_number: int
     event: str | None
     cp_loss: int
+    move_uci: str = ""
+    board_before_fen: str = ""
 
 
 def classify_blunder(
@@ -1128,13 +1144,34 @@ class BotWorker:
         """Return True if the worker is actively computing or has pending bot move requests."""
         return self._is_computing.is_set()
 
-    def stop(self) -> None:
-        """Signal the worker to terminate and wait briefly for thread exit."""
+    def stop(self, *, wait: bool = True) -> None:
+        """Signal the worker to terminate and release engine resources.
+
+        When ``wait=False``, finishes joining the worker thread and closing
+        Stockfish on a background daemon thread so UI navigation never stalls.
+        """
         self._stop_event.set()
         self._request_queue.put(("stop", None, 0.0, None))
-        if self._thread.is_alive():
-            self._thread.join(timeout=1.0)
-        self.bot.close()
+        if wait:
+            if self._thread.is_alive():
+                self._thread.join(timeout=2.0)
+            self.bot.close()
+            return
+
+        worker_thread = self._thread
+        bot = self.bot
+
+        def _async_cleanup() -> None:
+            if worker_thread.is_alive():
+                worker_thread.join(timeout=2.0)
+            try:
+                bot.close()
+            except Exception:
+                pass
+
+        threading.Thread(
+            target=_async_cleanup, daemon=True, name="BotWorkerCleanup"
+        ).start()
 
     def _cache_put(self, epd: str, pos_eval: PositionEval) -> None:
         if len(self._eval_cache) >= PLAYER_EVAL_CACHE_MAX and epd not in self._eval_cache:
@@ -1256,6 +1293,8 @@ class BotWorker:
                 player_move_number=int(ctx["player_move_number"]),
                 event=event,
                 cp_loss=cp_loss,
+                move_uci=str(ctx.get("move_uci", "")),
+                board_before_fen=str(ctx.get("board_before_fen", "")),
             )
         )
 
@@ -1279,11 +1318,13 @@ class BotWorker:
 
             if kind == "pre_eval":
                 # Skip stale pre-eval if a real bot move request is already waiting
-                if self._request_queue.empty():
+                if self._request_queue.empty() and not self._stop_event.is_set():
                     self._evaluate_full_strength(board, multipv=2)
                 continue
 
             # kind == "move": compute and emit bot reply FIRST so bot pacing is never delayed
+            if self._stop_event.is_set():
+                break
             try:
                 t_start = time.perf_counter()
                 if delay > 0:

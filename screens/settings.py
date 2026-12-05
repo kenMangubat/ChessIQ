@@ -1,9 +1,11 @@
 """Settings screen for Chess Ken."""
 
 from collections.abc import Callable
+import math
 
 import pygame
 
+from others.config import UI_FONT_FAMILY
 from screens.base_screen import BaseScreen
 from ui.button import Button
 
@@ -40,22 +42,22 @@ class SettingsScreen(BaseScreen):
         self._dragging_premove = False
 
         self._font_title = pygame.font.SysFont(
-            "Segoe UI", max(36, int(54 * self._scale)), bold=True
+            UI_FONT_FAMILY, max(36, int(54 * self._scale)), bold=True
         )
         self._font_label = pygame.font.SysFont(
-            "Segoe UI", max(20, int(26 * self._scale)), bold=True
+            UI_FONT_FAMILY, max(20, int(26 * self._scale)), bold=True
         )
         self._font_value = pygame.font.SysFont(
-            "Segoe UI", max(24, int(32 * self._scale)), bold=True
+            UI_FONT_FAMILY, max(24, int(32 * self._scale)), bold=True
         )
         self._font_hint = pygame.font.SysFont(
-            "Segoe UI", max(14, int(17 * self._scale))
+            UI_FONT_FAMILY, max(14, int(17 * self._scale))
         )
         self._font_state = pygame.font.SysFont(
-            "Segoe UI", max(14, int(18 * self._scale)), bold=True
+            UI_FONT_FAMILY, max(14, int(18 * self._scale)), bold=True
         )
         self._font_button = pygame.font.SysFont(
-            "Segoe UI", max(18, int(22 * self._scale)), bold=True
+            UI_FONT_FAMILY, max(18, int(22 * self._scale)), bold=True
         )
 
         self._panel = pygame.Rect(
@@ -158,10 +160,13 @@ class SettingsScreen(BaseScreen):
                 self._dragging_premove = False
 
     def update(self, dt: float) -> None:
-        self._btn_back.update(dt)
+        clamped_dt = min(max(0.0, float(dt)), 0.05)
+        self._btn_back.update(clamped_dt)
         target = 1.0 if self._premove_enabled else 0.0
-        step = min(14.0 * max(0.0, dt), 1.0)
+        step = 1.0 - math.exp(-14.0 * clamped_dt)
         self._premove_knob_t += (target - self._premove_knob_t) * step
+        if abs(target - self._premove_knob_t) < 1e-4:
+            self._premove_knob_t = target
 
     def draw(self) -> None:
         self.screen.fill(_BG)

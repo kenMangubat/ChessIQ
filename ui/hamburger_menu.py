@@ -3,7 +3,7 @@
 import numpy as np
 import pygame
 
-from others.config import ASSETS_DIR
+from others.config import ASSETS_DIR, UI_FONT_FAMILY
 from ui.button import Button
 
 
@@ -17,6 +17,8 @@ _ACTION_ICON_FILES: dict[str, str] = {
     "restart": "restart.jpg",
 }
 _MENU_TEXT_COLOR = (235, 239, 244)
+_MENU_ANIM_DURATION: float = 0.16
+_MENU_SLIDE_PX: float = 8.0
 _TOGGLE_MARGIN = 22
 _MIN_TOGGLE_MARGIN = 12
 _TOGGLE_SIZE = 50
@@ -97,13 +99,15 @@ class HamburgerMenu:
         toggle_bottom_limit: int | None = None,
     ) -> None:
         self.is_open = False
+        self._open_anim: float = 0.0
+        self._panel_canvas: pygame.Surface | None = None
         self._scale = scale
         self._height = height
         self._font = pygame.font.SysFont(
-            "Segoe UI", max(15, int(17 * scale)), bold=True
+            UI_FONT_FAMILY, max(15, int(17 * scale)), bold=True
         )
         self._menu_font = pygame.font.SysFont(
-            "Segoe UI", max(15, int(16 * scale))
+            UI_FONT_FAMILY, max(15, int(16 * scale))
         )
 
         margin = max(_MIN_TOGGLE_MARGIN, int(_TOGGLE_MARGIN * scale))
@@ -235,9 +239,15 @@ class HamburgerMenu:
         return None
 
     def update(self, dt: float) -> None:
-        self._toggle.update(dt)
+        clamped_dt = min(max(0.0, float(dt)), 0.05)
+        self._toggle.update(clamped_dt)
+        step = clamped_dt / max(0.01, _MENU_ANIM_DURATION)
+        if self.is_open:
+            self._open_anim = min(1.0, self._open_anim + step)
+        else:
+            self._open_anim = max(0.0, self._open_anim - step)
         for _, button in self._items:
-            button.update(dt)
+            button.update(clamped_dt)
 
     def draw(self, surface: pygame.Surface) -> None:
         self._toggle.draw(surface)
@@ -255,36 +265,58 @@ class HamburgerMenu:
                 line_width,
             )
 
-        if self.is_open:
-            pygame.draw.rect(
-                surface,
-                (24, 28, 36),
-                self._panel,
-                border_radius=max(8, int(12 * self._scale)),
-            )
-            pygame.draw.rect(
-                surface,
-                (48, 57, 69),
-                self._panel,
-                width=max(1, int(2 * self._scale)),
-                border_radius=max(8, int(12 * self._scale)),
-            )
-            icon_gap = max(6, int(8 * self._scale))
-            for action, button in self._items:
-                button.draw(surface)
-                icon_surf = self._item_icons.get(action)
-                label_surf = self._item_labels.get(action)
-                if icon_surf is not None and label_surf is not None:
-                    rect = button.base_rect
-                    total_w = icon_surf.get_width() + icon_gap + label_surf.get_width()
-                    start_x = rect.centerx - total_w // 2
-                    surface.blit(
-                        icon_surf,
-                        icon_surf.get_rect(midleft=(start_x, rect.centery)),
-                    )
-                    surface.blit(
-                        label_surf,
-                        label_surf.get_rect(
-                            midleft=(start_x + icon_surf.get_width() + icon_gap, rect.centery)
-                        ),
-                    )
+        anim_t = self._open_anim if (self._open_anim > 0.01 or not self.is_open) else 1.0
+        if self.is_open or anim_t > 0.01:
+            eased = 1.0 - (1.0 - anim_t) ** 3
+            if eased >= 0.999:
+                self._draw_panel_into(surface, 0, 0)
+                return
+            pw, ph = self._panel.size
+            if self._panel_canvas is None or self._panel_canvas.get_size() != (pw, ph):
+                self._panel_canvas = pygame.Surface((pw, ph), pygame.SRCALPHA)
+            self._panel_canvas.fill((0, 0, 0, 0))
+            self._draw_panel_into(self._panel_canvas, self._panel.left, self._panel.top)
+            self._panel_canvas.set_alpha(max(0, min(255, round(255 * eased))))
+            slide_y = round(-_MENU_SLIDE_PX * (1.0 - eased) * self._scale)
+            surface.blit(self._panel_canvas, (self._panel.left, self._panel.top + slide_y))
+            self._panel_canvas.set_alpha(255)
+
+    def _draw_panel_into(self, target: pygame.Surface, ox: int, oy: int) -> None:
+        panel_rect = self._panel.move(-ox, -oy)
+        pygame.draw.rect(
+            target,
+            (24, 28, 36),
+            panel_rect,
+            border_radius=max(8, int(12 * self._scale)),
+        )
+        pygame.draw.rect(
+            target,
+            (48, 57, 69),
+            panel_rect,
+            width=max(1, int(2 * self._scale)),
+            border_radius=max(8, int(12 * self._scale)),
+        )
+        icon_gap = max(6, int(8 * self._scale))
+        for action, button in self._items:
+            orig_rect = button.base_rect
+            if ox or oy:
+                button.base_rect = orig_rect.move(-ox, -oy)
+            button.draw(target)
+            icon_surf = self._item_icons.get(action)
+            label_surf = self._item_labels.get(action)
+            if icon_surf is not None and label_surf is not None:
+                rect = button.base_rect
+                total_w = icon_surf.get_width() + icon_gap + label_surf.get_width()
+                start_x = rect.centerx - total_w // 2
+                target.blit(
+                    icon_surf,
+                    icon_surf.get_rect(midleft=(start_x, rect.centery)),
+                )
+                target.blit(
+                    label_surf,
+                    label_surf.get_rect(
+                        midleft=(start_x + icon_surf.get_width() + icon_gap, rect.centery)
+                    ),
+                )
+            if ox or oy:
+                button.base_rect = orig_rect

@@ -53,6 +53,7 @@ from screens.game import (
 )
 from screens.opponent_select import OpponentSelectScreen, _BOTS
 from screens.settings import SettingsScreen
+from ui.sound_manager import SoundManager
 from ui.speech_bubble import (
     BLUNDER_MAX_PER_GAME,
     BLUNDER_MIN_PLAYER_MOVES_BETWEEN,
@@ -73,7 +74,10 @@ from ui.animated_board import (
     ANIMATION_MAX_DURATION,
     CAPTURE_FADE_DURATION,
     MAX_ANIMATION_DT,
+    MAX_PREMOVE_QUEUE,
+    PREMOVE_CANCEL_FLASH_DURATION,
     AnimatedBoard,
+    build_virtual_premove_board,
     compute_move_duration,
     ease_progress,
     get_bot_think_range,
@@ -2530,6 +2534,346 @@ def test_board_annotations_render_performance_and_visual_sanity() -> None:
     assert avg_ms < 8.0, f"Board draw with annotations too slow: {avg_ms:.2f} ms/frame"
 
 
+def test_multiple_premoves_multi_piece_single_piece_and_illegal_clear():
+    """Verify multi-premove chains (multiple pieces & single-piece chains), cap, illegal clear, specials, and eval tagging."""
+    pygame.init()
+
+    def _drag_sq(scr: GameScreen, from_sq: int, to_sq: int) -> None:
+        fx, fy = scr._board._square_center(from_sq)
+        tx, ty = scr._board._square_center(to_sq)
+        start = (int(fx) + scr._board_area.left, int(fy) + scr._board_area.top)
+        mid = ((start[0] + int(tx) + scr._board_area.left) // 2, (start[1] + int(ty) + scr._board_area.top) // 2)
+        end = (int(tx) + scr._board_area.left, int(ty) + scr._board_area.top)
+        scr.handle_events([pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=start)])
+        scr.handle_events([pygame.event.Event(pygame.MOUSEMOTION, pos=mid, rel=(10, 0), buttons=(1, 0, 0))])
+        scr.handle_events([pygame.event.Event(pygame.MOUSEMOTION, pos=end, rel=(10, 0), buttons=(1, 0, 0))])
+        scr.handle_events([pygame.event.Event(pygame.MOUSEBUTTONUP, button=1, pos=end)])
+
+    def _click_sq(scr: GameScreen, sq: int, button: int = 1) -> None:
+        cx, cy = scr._board._square_center(sq)
+        pos = (int(cx) + scr._board_area.left, int(cy) + scr._board_area.top)
+        scr.handle_events([pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=button, pos=pos)])
+        scr.handle_events([pygame.event.Event(pygame.MOUSEBUTTONUP, button=button, pos=pos)])
+
+    # 1. Bullet multi-piece drag sequence: e4 live, then queue Nf3 -> c3 -> g3 -> Bg2 (4 premoves)
+    screen, worker = _game_screen("White")
+    screen._selected_time_control = "1 min"
+    screen._begin_new_game()
+    assert screen._clock.is_timed
+
+    _drag_sq(screen, chess.E2, chess.E4)
+    assert screen._game.san_moves == ["e4"]
+    assert screen._game.turn_color == chess.BLACK
+
+    _drag_sq(screen, chess.G1, chess.F3)
+    _drag_sq(screen, chess.C2, chess.C3)
+    _drag_sq(screen, chess.G2, chess.G3)
+    _drag_sq(screen, chess.F1, chess.G2)
+    assert screen._board.premove_queue == (
+        (chess.G1, chess.F3, None),
+        (chess.C2, chess.C3, None),
+        (chess.G2, chess.G3, None),
+        (chess.F1, chess.G2, None),
+    )
+    assert screen._board.premove_count == 4
+    screen.draw()  # renders clean coral-red square highlights (no arrows/numbers)
+
+    # Execute all 4 premoves automatically as Black plays 4 benign replies
+    for bot_uci in ("e7e6", "d7d6", "b8c6", "g8f6"):
+        screen._apply_bot_move(chess.Move.from_uci(bot_uci))
+        _finish_animation(screen)
+        screen.update(1 / 60.0)
+        _finish_animation(screen)
+    assert screen._board.premove_count == 0
+    assert screen._game.san_moves == ["e4", "e6", "Nf3", "d6", "c3", "Nc6", "g3", "Nf6", "Bg2"]
+    # Verify last premoved move generated properly tagged eval context (move_uci + board_before_fen)
+    assert screen._pending_player_eval_ctx is None or screen._pending_player_eval_ctx.get("move_uci") == "f1g2"
+    screen.close()
+
+    # 2. Single-piece multi-step drag chain (g1->f3, f3->e5, e5->d7) + MAX_PREMOVE_QUEUE cap (5)
+    screen2, _ = _game_screen("White")
+    screen2._apply_player_move(chess.E2, chess.E4, None)
+    _finish_animation(screen2)
+
+    _drag_sq(screen2, chess.G1, chess.F3)  # #1: Knight g1->f3
+    # Cannot move g1 again because virtual board moved Knight off g1!
+    _click_sq(screen2, chess.G1)
+    assert screen2._board.premove_selected is None
+    assert screen2._board.premove_count == 0  # clicking empty virtual square clears queue
+
+    # Re-queue 5 moves (including chaining the same Knight g1->f3->e5->d7)
+    _drag_sq(screen2, chess.G1, chess.F3)  # #1
+    _drag_sq(screen2, chess.F3, chess.E5)  # #2 (same knight from virtual square f3!)
+    _drag_sq(screen2, chess.E5, chess.C6)  # #3 (same knight from virtual square e5!)
+    _drag_sq(screen2, chess.D2, chess.D4)  # #4
+    _drag_sq(screen2, chess.C1, chess.F4)  # #5
+    assert screen2._board.premove_count == MAX_PREMOVE_QUEUE
+
+    # Attempting to add a 6th premove must NOT exceed MAX_PREMOVE_QUEUE or wipe existing 5
+    _drag_sq(screen2, chess.A2, chess.A3)
+    assert screen2._board.premove_count == MAX_PREMOVE_QUEUE
+    screen2.draw()
+
+    # Execute first two knight hops (Nf3, Ne5) after Black plays a6, b6
+    screen2._apply_bot_move(chess.Move.from_uci("a7a6"))
+    _finish_animation(screen2)
+    screen2.update(1 / 60.0)
+    _finish_animation(screen2)
+    assert screen2._game.san_moves[-1] == "Nf3"
+    assert screen2._board.premove_count == 4
+
+    screen2._apply_bot_move(chess.Move.from_uci("b7b6"))
+    _finish_animation(screen2)
+    screen2.update(1 / 60.0)
+    _finish_animation(screen2)
+    assert screen2._game.san_moves[-1] == "Ne5"
+    assert screen2._board.premove_count == 3
+
+    # Now Black plays d6 and captures/attacks — let Black play f6? Better: Black checks or blocks!
+    # Queue test for ILLEGAL move clearing the ENTIRE remaining queue + cancel flash:
+    # Here premove #3 is e5->c6; Black plays d7d6 (legal for Ne5->c6), wait let Black play Bb7?
+    # To make e5->c6 ILLEGAL, have Black give check or capture e5! Actually Black has pawn on f7:
+    # Black plays d7d6 (not blocking c6). Let's force check or capture via a fresh board below.
+    screen2.close()
+
+    # 3. Illegal sequence clears ENTIRE queue & triggers cancel flash (king in check / blocked own pawn)
+    screen3, _ = _game_screen("White")
+    screen3._apply_player_move(chess.F2, chess.F3, None)
+    _finish_animation(screen3)
+    # Queue 3 premoves: a2->a3, b2->b3, c2->c3
+    _drag_sq(screen3, chess.A2, chess.A3)
+    _drag_sq(screen3, chess.B2, chess.B3)
+    _drag_sq(screen3, chess.C2, chess.C3)
+    assert screen3._board.premove_count == 3
+
+    # Black plays e6 -> a3 executes legally, 2 remain
+    screen3._apply_bot_move(chess.Move.from_uci("e7e6"))
+    _finish_animation(screen3)
+    screen3.update(1 / 60.0)
+    _finish_animation(screen3)
+    assert screen3._game.san_moves == ["f3", "e6", "a3"]
+    assert screen3._board.premove_count == 2
+
+    # Black plays Qh4+ (CHECK!) -> b3 is ILLEGAL -> ENTIRE remaining queue (b3 AND c3) must clear!
+    screen3._apply_bot_move(chess.Move.from_uci("d8h4"))
+    for _ in range(40):
+        if not screen3._board.is_animating:
+            break
+        screen3.update(1 / 60.0)
+    assert screen3._board.premove_count == 0
+    assert screen3._game.san_moves == ["f3", "e6", "a3", "Qh4+"]
+    assert screen3._game.turn_color == chess.WHITE
+    assert len(screen3._board._premove_cancel_squares) >= 2  # visual cancel cue active
+    screen3.draw()
+    # Advance cancel flash duration -> clears cleanly
+    for _ in range(25):
+        screen3._board.update(1 / 60.0)
+    assert screen3._board._premove_cancel_squares == []
+    screen3.close()
+
+    # 4. Special moves: Castling + Castled-Rook chain, Chained Promotion picker, En Passant
+    # 4a. Castling O-O then Re1 on virtual board
+    castle_game = ChessGame("r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1")
+    vboard = build_virtual_premove_board(
+        castle_game.board,
+        [(chess.E1, chess.G1, None)],
+        chess.WHITE,
+    )
+    assert vboard.piece_at(chess.G1) == chess.Piece(chess.KING, chess.WHITE)
+    assert vboard.piece_at(chess.F1) == chess.Piece(chess.ROOK, chess.WHITE)
+    assert chess.E1 in premove_targets_from(vboard, chess.F1, chess.WHITE)
+    assert not vboard.has_castling_rights(chess.WHITE)
+
+    # 4b. Chained pawn promotion: e6->e7 (#1), then e7->e8 opens picker -> pick Knight ('n')
+    screen4, _ = _game_screen("White")
+    screen4._game = ChessGame("7k/8/4P3/8/8/8/8/4K3 b - - 0 1")
+    screen4._board.attach_game(screen4._game, flipped=False)
+    _drag_sq(screen4, chess.E6, chess.E7)
+    assert screen4._board.premove_queue == ((chess.E6, chess.E7, None),)
+    _drag_sq(screen4, chess.E7, chess.E8)
+    assert screen4._board.promotion_pending is True
+    assert screen4._board._promotion_is_premove is True
+    # Click Knight tile on promotion overlay
+    knight_rect = dict(screen4._board.promotion_rects())["n"]
+    kpos = (knight_rect.centerx + screen4._board_area.left, knight_rect.centery + screen4._board_area.top)
+    screen4.handle_events([pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=kpos)])
+    screen4.handle_events([pygame.event.Event(pygame.MOUSEBUTTONUP, button=1, pos=kpos)])
+    assert screen4._board.promotion_pending is False
+    assert screen4._board.premove_queue == (
+        (chess.E6, chess.E7, None),
+        (chess.E7, chess.E8, "n"),
+    )
+    screen4._apply_bot_move(chess.Move.from_uci("h8g8"))
+    _finish_animation(screen4)
+    screen4.update(1 / 60.0)
+    _finish_animation(screen4)
+    screen4._apply_bot_move(chess.Move.from_uci("g8f8"))
+    _finish_animation(screen4)
+    screen4.update(1 / 60.0)
+    _finish_animation(screen4)
+    assert screen4._game.board.piece_at(chess.E8) == chess.Piece(chess.KNIGHT, chess.WHITE)
+    screen4.close()
+
+    # 4c. En passant premove execution
+    screen5, _ = _game_screen("White")
+    screen5._game = ChessGame("4k3/3p4/8/4P3/8/8/8/4K3 b - - 0 1")
+    screen5._board.attach_game(screen5._game, flipped=False)
+    _drag_sq(screen5, chess.E5, chess.D6)
+    assert screen5._board.premove_queue == ((chess.E5, chess.D6, None),)
+    screen5._apply_bot_move(chess.Move.from_uci("d7d5"))
+    _finish_animation(screen5)
+    screen5.update(1 / 60.0)
+    _finish_animation(screen5)
+    assert screen5._game.board.piece_at(chess.D6) == chess.Piece(chess.PAWN, chess.WHITE)
+    assert screen5._game.board.piece_at(chess.D5) is None
+    screen5.close()
+
+    # 5. All cancel triggers: right-click (first clears queue, second annotates), Esc, flip, disable toggle, resign
+    screen6, _ = _game_screen("White")
+    screen6._apply_player_move(chess.E2, chess.E4, None)
+    _finish_animation(screen6)
+    _drag_sq(screen6, chess.G1, chess.F3)
+    _drag_sq(screen6, chess.F1, chess.C4)
+    assert screen6._board.premove_count == 2
+
+    # First right-click clears entire queue WITHOUT adding a square annotation
+    _click_sq(screen6, chess.D4, button=3)
+    assert screen6._board.premove_count == 0
+    assert not screen6._board.has_annotations
+
+    # Second right-click (queue now empty) adds square annotation normally
+    _click_sq(screen6, chess.D4, button=3)
+    assert chess.D4 in screen6._board.square_annotations
+
+    # Board flip clears queue
+    _drag_sq(screen6, chess.G1, chess.F3)
+    _drag_sq(screen6, chess.C2, chess.C3)
+    assert screen6._board.premove_count == 2
+    screen6._board.set_flipped(True)
+    assert screen6._board.premove_count == 0
+    screen6._board.set_flipped(False)
+
+    # Turning premove setting OFF clears queue
+    _drag_sq(screen6, chess.G1, chess.F3)
+    _drag_sq(screen6, chess.C2, chess.C3)
+    assert screen6._board.premove_count == 2
+    screen6.set_premove_enabled(False)
+    assert screen6._board.premove_count == 0
+    screen6.set_premove_enabled(True)
+
+    # Eval matching rejects mismatched move_uci / board_before_fen
+    bad_eval = PlayerMoveEvaluation(
+        generation=screen6._match_generation,
+        move_ply=len(screen6._game.move_history),
+        player_move_number=screen6._player_move_count,
+        event="PLAYER_BLUNDER",
+        cp_loss=300,
+        move_uci="d2d4",  # actual move was e2e4!
+        board_before_fen=chess.STARTING_FEN,
+    )
+    assert screen6._eval_matches_current_move(bad_eval) is False
+    good_eval = PlayerMoveEvaluation(
+        generation=screen6._match_generation,
+        move_ply=len(screen6._game.move_history),
+        player_move_number=screen6._player_move_count,
+        event="PLAYER_BLUNDER",
+        cp_loss=300,
+        move_uci="e2e4",
+        board_before_fen=chess.STARTING_FEN,
+    )
+    assert screen6._eval_matches_current_move(good_eval) is True
+
+    # Resign clears queue
+    _drag_sq(screen6, chess.G1, chess.F3)
+    assert screen6._board.premove_count == 1
+    screen6._resign()
+    assert screen6._board.premove_count == 0
+    screen6.close()
+
+
+def test_chess_game_cached_status_stays_accurate():
+    """Verify fingerprint-cached is_game_over / outcome stays exact across all mutations."""
+    g = ChessGame()
+    assert g.is_game_over is False
+    assert g.outcome.status == "ongoing"
+    # Fool's mate
+    for uci in ("f2f3", "e7e5", "g2g4", "d8h4"):
+        assert g.make_uci(uci) is not None
+    assert g.is_game_over is True
+    assert g.outcome.status == "checkmate"
+    # Undo restores ongoing
+    g.undo_move()
+    assert g.is_game_over is False
+    assert g.outcome.status == "ongoing"
+    # Direct underlying board push invalidates fingerprint too
+    g.board.push(chess.Move.from_uci("d8h4"))
+    assert g.is_game_over is True
+    g.board.pop()
+    assert g.is_game_over is False
+    # Resign / reset
+    g.resign("white")
+    assert g.is_game_over is True
+    g.reset()
+    assert g.is_game_over is False
+
+
+def test_deferred_setup_greeting_and_smooth_transitions():
+    """Verify deferred setup greeting waits until transition completes (never plays during init)."""
+    pygame.init()
+    surf = pygame.display.set_mode((1280, 720))
+
+    played_voices: list[tuple[str, str]] = []
+
+    class RecordingSound(SoundManager):
+        def __init__(self) -> None:
+            super().__init__(volume=0.0)
+
+        def play_voice(self, bot_id: str, line_id: str, explicit_audio: str | None = None) -> bool:
+            played_voices.append((bot_id, line_id))
+            return True
+
+    sm = RecordingSound()
+    gs = GameScreen(surf, _OPPONENT, sound_manager=sm, defer_greeting=True)
+    # Must NOT have fired greeting voice or bubble during __init__
+    assert played_voices == []
+    assert gs._speech.is_visible is False
+    # Board, time control, and color buttons are ready & rendered BEFORE voice plays
+    gs.update(1 / 60.0)
+    gs.draw()
+    assert played_voices == []
+    assert gs._speech.is_visible is False
+
+    # Once transition finishes, greeting bubble & voice start together in sync
+    gs.on_transition_complete()
+    assert played_voices == [("sick_ken", "greeting")]
+    assert gs._speech.is_visible is True
+    # Calling on_transition_complete again is a safe no-op (never replays)
+    gs.on_transition_complete()
+    assert len(played_voices) == 1
+
+    # Hamburger menu animates smoothly open & closed
+    gs._menu.toggle()
+    assert gs._menu.is_open is True
+    gs._menu.update(0.05)
+    assert 0.0 < gs._menu._open_anim < 1.0
+    gs.draw()
+    for _ in range(15):
+        gs._menu.update(1 / 60.0)
+    assert gs._menu._open_anim == 1.0
+    gs._menu.toggle()
+    gs._menu.update(0.05)
+    assert 0.0 < gs._menu._open_anim < 1.0
+    gs.draw()
+    gs.close()
+
+    # If close() happens before transition finishes, late on_transition_complete does NOT leak voice
+    played_voices.clear()
+    gs2 = GameScreen(surf, _OPPONENT, sound_manager=sm, defer_greeting=True)
+    gs2.close()
+    gs2.on_transition_complete()
+    assert played_voices == []
+
+
 if __name__ == "__main__":
     test_orientation_round_trip()
     test_orientation_corners_and_off_board()
@@ -2568,6 +2912,9 @@ if __name__ == "__main__":
     test_time_control_modern_spacing_animation_and_responsiveness()
     test_speech_bubble_entrance_dynamic_text_and_reduced_motion()
     test_premove_settings_toggle_and_gameplay()
+    test_multiple_premoves_multi_piece_single_piece_and_illegal_clear()
+    test_chess_game_cached_status_stays_accurate()
+    test_deferred_setup_greeting_and_smooth_transitions()
     test_hamburger_toggle_does_not_overlap_profile_bubble()
     test_hamburger_menu_actions_after_game_over()
     test_move_review_arrow_keys_click_and_nav_bar()

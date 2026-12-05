@@ -22,7 +22,7 @@ import chess
 import pygame
 
 from chess_logic.chess_game import ChessGame, MoveInfo
-from others.config import ASSETS_DIR
+from others.config import ASSETS_DIR, SYMBOL_FONT_FAMILY, UI_FONT_FAMILY
 from ui.chess_rules import Position, START_FEN, LINES, PIECE_NAMES
 
 
@@ -33,6 +33,8 @@ ANIMATION_DURATION_PER_SQUARE: float = 0.022
 ANIMATION_MAX_DURATION: float = 0.32
 ANIMATION_KNIGHT_DISTANCE: float = 2.0  # crisp medium distance for knight hops
 PREMOVE_ANIMATION_DURATION: float = 0.13  # snappy, smooth glide for premoves
+MAX_PREMOVE_QUEUE: int = 5  # maximum number of sequential premoves queued
+PREMOVE_CANCEL_FLASH_DURATION: float = 0.28  # brief visual cue when illegal premove clears queue
 
 # Frame timing clamp (prevents pieces from teleporting after a frame hitch)
 MAX_ANIMATION_DT: float = 1.0 / 20.0
@@ -46,6 +48,7 @@ ANIMATION_SCALE_PEAK: float = 1.03
 
 # Captured piece fade-out after moving piece lands (seconds)
 CAPTURE_FADE_DURATION: float = 0.10
+PROMOTION_FADE_DURATION: float = 0.14
 
 # Bot pacing: minimum total perceived thinking time ranges (seconds)
 # Measured AFTER the player's piece finishes sliding so bot replies never feel instant.
@@ -130,13 +133,32 @@ def _convert_surface(surf: pygame.Surface, alpha: bool = True) -> pygame.Surface
     return surf
 
 
+_SVG_XML_CACHE: dict[str, str] = {}
+_SVG_SURFACE_CACHE: dict[tuple[str, int], pygame.Surface] = {}
+_SVG_SURFACE_CACHE_MAX: int = 128
+
+
 def _load_svg_at_size(svg_path: Path, size: int) -> pygame.Surface:
-    document = minidom.parse(str(svg_path))
+    key_path = str(svg_path)
+    cache_key = (key_path, size)
+    cached = _SVG_SURFACE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    raw_xml = _SVG_XML_CACHE.get(key_path)
+    if raw_xml is None:
+        raw_xml = svg_path.read_text(encoding="utf-8")
+        _SVG_XML_CACHE[key_path] = raw_xml
+    document = minidom.parseString(raw_xml)
     root = document.documentElement
     root.setAttribute("width", f"{size}px")
     root.setAttribute("height", f"{size}px")
     svg_data = document.toxml(encoding="utf-8")
-    return _convert_surface(pygame.image.load(io.BytesIO(svg_data), str(svg_path)), alpha=True)
+    surf = _convert_surface(pygame.image.load(io.BytesIO(svg_data), key_path), alpha=True)
+    if len(_SVG_SURFACE_CACHE) >= _SVG_SURFACE_CACHE_MAX:
+        oldest = next(iter(_SVG_SURFACE_CACHE))
+        _SVG_SURFACE_CACHE.pop(oldest, None)
+    _SVG_SURFACE_CACHE[cache_key] = surf
+    return surf
 
 
 # ── board themes ────────────────────────────────────────────────────
@@ -193,7 +215,10 @@ _BLACK_GLYPHS = {"K": "♚", "Q": "♛", "R": "♜", "B": "♝", "N": "♞", "P"
 _SELECT_COLOR = (20, 85, 30, 120)
 _MARKER_COLOR = (20, 85, 30, 110)
 _PREMOVE_COLOR = (224, 72, 64, 150)
+_PREMOVE_QUEUED_COLOR = (224, 72, 64, 105)
 _PREMOVE_DOT_COLOR = (224, 72, 64, 125)
+_PREMOVE_CANCEL_FLASH_COLOR: tuple[int, int, int, int] = (239, 68, 68, 180)
+_SINGLE_ARROW_CACHE_MAX: int = 96
 _CHECK_COLOR = (230, 30, 30)
 _PROMO_DIM = (0, 0, 0, 140)
 _PROMO_TILE = (240, 240, 240)
@@ -317,6 +342,69 @@ def premove_targets_from(
     return sorted(targets)
 
 
+_PROMO_PIECE_MAP: dict[str, chess.PieceType] = {
+    "q": chess.QUEEN,
+    "r": chess.ROOK,
+    "b": chess.BISHOP,
+    "n": chess.KNIGHT,
+}
+
+
+def build_virtual_premove_board(
+    board: chess.Board,
+    premoves: list[tuple[int, int, str | None]] | tuple[tuple[int, int, str | None], ...] | deque[tuple[int, int, str | None]],
+    player_color: chess.Color,
+) -> chess.Board:
+    """Return a virtual copy of *board* with queued *premoves* applied in order.
+
+    Opponent replies are unknown, so only the player's own queued moves are
+    projected onto the virtual position. Handles normal moves, captures,
+    promotions, castling rook movement, and castling-right updates.
+    """
+    vboard = board.copy(stack=False)
+    for from_sq, to_sq, promo in premoves:
+        piece = vboard.piece_at(from_sq)
+        if piece is None or piece.color != player_color:
+            break
+        vboard.remove_piece_at(from_sq)
+
+        # Update castling rook placement and castling rights virtually
+        if piece.piece_type == chess.KING:
+            if abs(chess.square_file(to_sq) - chess.square_file(from_sq)) == 2:
+                rank = chess.square_rank(from_sq)
+                if chess.square_file(to_sq) == 6:
+                    rook_from, rook_to = chess.square(7, rank), chess.square(5, rank)
+                else:
+                    rook_from, rook_to = chess.square(0, rank), chess.square(3, rank)
+                rook = vboard.piece_at(rook_from)
+                if (
+                    rook is not None
+                    and rook.color == player_color
+                    and rook.piece_type == chess.ROOK
+                ):
+                    vboard.remove_piece_at(rook_from)
+                    vboard.set_piece_at(rook_to, rook)
+            if player_color == chess.WHITE:
+                vboard.castling_rights &= ~(chess.BB_H1 | chess.BB_A1)
+            else:
+                vboard.castling_rights &= ~(chess.BB_H8 | chess.BB_A8)
+        elif piece.piece_type == chess.ROOK:
+            if from_sq == chess.H1:
+                vboard.castling_rights &= ~chess.BB_H1
+            elif from_sq == chess.A1:
+                vboard.castling_rights &= ~chess.BB_A1
+            elif from_sq == chess.H8:
+                vboard.castling_rights &= ~chess.BB_H8
+            elif from_sq == chess.A8:
+                vboard.castling_rights &= ~chess.BB_A8
+
+        placed = piece
+        if piece.piece_type == chess.PAWN and promo in _PROMO_PIECE_MAP:
+            placed = chess.Piece(_PROMO_PIECE_MAP[promo], player_color)
+        vboard.set_piece_at(to_sq, placed)
+    return vboard
+
+
 class AnimatedBoard:
     """Self-contained animated chessboard that draws onto a parent surface.
 
@@ -356,6 +444,10 @@ class AnimatedBoard:
         self._annot_preview_cache: tuple[
             tuple[int, int, str] | None, pygame.Surface | None, tuple[int, int]
         ] = (None, None, (0, 0))
+        self._single_arrow_cache: dict[
+            tuple[int, int, tuple[int, int, int], int, int, int, bool, int],
+            tuple[pygame.Surface, tuple[int, int]],
+        ] = {}
         self._fade_old_surf: pygame.Surface | None = None
         self._fade_new_surf: pygame.Surface | None = None
         self._rebuild_geometry(width, height, scale)
@@ -391,17 +483,24 @@ class AnimatedBoard:
         self._capture_targets: set[int] = set()
         self._promotion: tuple[int, int] | None = None
         self._promotion_is_premove: bool = False
+        self._promotion_color: chess.Color | None = None
         self._promotion_hover: str | None = None
+        self._promo_anim_elapsed: float = 0.0
+        self._promo_anim_started: bool = False
         self._hint_squares: tuple[int, int] | None = None
         self._premove_selected: int | None = None
         self._premove_targets: list[int] = []
-        self._premove: tuple[int, int, str | None] | None = None
+        self._premove_queue: deque[tuple[int, int, str | None]] = deque()
+        self._premove_cancel_squares: list[int] = []
+        self._premove_cancel_elapsed: float = 0.0
         # Smooth click-and-drag state (supports both live moves and premoves)
         self._drag_origin: int | None = None
         self._drag_start_pos: tuple[int, int] = (0, 0)
         self._drag_pos: tuple[int, int] = (0, 0)
         self._drag_active: bool = False
         self._drag_is_premove: bool = False
+        self._drag_piece_symbol: str | None = None
+        self._drag_origin_is_real_piece: bool = True
         # Historical move review overlay (read-only snapshot; None = live board)
         self._review_board: chess.Board | None = None
         self._review_last_move: MoveInfo | None = None
@@ -432,10 +531,10 @@ class AnimatedBoard:
         self._border_w = max(3, int(self._sq * 0.06))
 
         coord_size = max(10, int(self._sq * 0.18))
-        self._coord_font = pygame.font.SysFont("Segoe UI", coord_size, bold=True)
+        self._coord_font = pygame.font.SysFont(UI_FONT_FAMILY, coord_size, bold=True)
 
         piece_size = max(24, int(self._sq * 0.78))
-        self._piece_font = pygame.font.SysFont("Segoe UI Symbol", piece_size)
+        self._piece_font = pygame.font.SysFont(SYMBOL_FONT_FAMILY, piece_size)
 
         self._board_surf = self._render_empty_board()
         self._piece_cache.clear()
@@ -451,6 +550,7 @@ class AnimatedBoard:
         self._annot_arrows_surf = None
         self._annot_arrows_dirty = True
         self._annot_preview_cache = (None, None, (0, 0))
+        self._single_arrow_cache.clear()
         self._fade_old_surf = None
         self._fade_new_surf = None
 
@@ -685,12 +785,14 @@ class AnimatedBoard:
         return self._flipped
 
     def set_flipped(self, flipped: bool) -> None:
-        """Change orientation and re-render the cached empty board."""
+        """Change orientation, clear queued premoves, and re-render the cached empty board."""
         if flipped != self._flipped:
             self._flipped = flipped
+            self.clear_premove()
             self._board_surf = self._render_empty_board()
             self._annot_arrows_dirty = True
             self._annot_preview_cache = (None, None, (0, 0))
+            self._single_arrow_cache.clear()
 
     def _file_rank_to_pixel(self, file: int, rank: int) -> tuple[int, int]:
         """Top-left pixel of (file, rank) on the board surface, honouring orientation."""
@@ -775,8 +877,31 @@ class AnimatedBoard:
 
     @property
     def premove(self) -> tuple[int, int, str | None] | None:
-        """Currently queued premove `(from_sq, to_sq, promotion)`, or None."""
-        return self._premove
+        """First queued premove `(from_sq, to_sq, promotion)`, or None."""
+        return self._premove_queue[0] if self._premove_queue else None
+
+    @property
+    def premove_queue(self) -> tuple[tuple[int, int, str | None], ...]:
+        """Ordered tuple of all currently queued premoves."""
+        return tuple(self._premove_queue)
+
+    @property
+    def has_premoves(self) -> bool:
+        """True when at least one premove is queued."""
+        return bool(self._premove_queue)
+
+    @property
+    def premove_count(self) -> int:
+        """Number of currently queued premoves."""
+        return len(self._premove_queue)
+
+    def virtual_premove_board(self, player_color: chess.Color) -> chess.Board | None:
+        """Return virtual board reflecting live position plus all queued premoves."""
+        if self._game is None:
+            return None
+        return build_virtual_premove_board(
+            self._game.board, self._premove_queue, player_color
+        )
 
     @property
     def premove_selected(self) -> int | None:
@@ -935,33 +1060,91 @@ class AnimatedBoard:
         self._drag_origin = None
         self._drag_active = False
         self._drag_is_premove = False
+        self._drag_piece_symbol = None
+        self._drag_origin_is_real_piece = True
 
-    def clear_premove(self) -> None:
-        """Cancel any queued premove and premove piece selection."""
-        self._premove = None
+    def clear_premove(
+        self,
+        *,
+        flash_cancel: bool = False,
+        extra_flash_squares: tuple[int, ...] | list[int] = (),
+    ) -> None:
+        """Cancel all queued premoves and premove piece selection."""
+        if flash_cancel:
+            seen: set[int] = set()
+            flash_sqs: list[int] = []
+            for sq in extra_flash_squares:
+                if 0 <= sq < 64 and sq not in seen:
+                    seen.add(sq)
+                    flash_sqs.append(sq)
+            for from_sq, to_sq, _promo in self._premove_queue:
+                for sq in (from_sq, to_sq):
+                    if sq not in seen:
+                        seen.add(sq)
+                        flash_sqs.append(sq)
+            if flash_sqs:
+                self._premove_cancel_squares = flash_sqs
+                self._premove_cancel_elapsed = 0.0
+        self._premove_queue.clear()
         self._premove_selected = None
         self._premove_targets = []
         if self._promotion_is_premove:
             self._promotion = None
             self._promotion_is_premove = False
+            self._promotion_color = None
             self._promotion_hover = None
         if self._drag_is_premove:
             self.cancel_drag()
 
     def pop_premove(self) -> tuple[int, int, str | None] | None:
-        """Consume and return the queued premove, clearing premove overlays."""
-        queued = self._premove
-        self.clear_premove()
-        return queued
+        """Pop and return the first queued premove, preserving any subsequent queued premoves."""
+        if not self._premove_queue:
+            return None
+        return self._premove_queue.popleft()
+
+    def revalidate_premove_selection(self, player_color: chess.Color) -> None:
+        """Refresh or clear an in-progress premove selection against the current virtual board."""
+        if self._game is None:
+            return
+        vboard = self.virtual_premove_board(player_color)
+        if vboard is None:
+            return
+        if self._promotion is not None and self._promotion_is_premove:
+            from_sq, to_sq = self._promotion
+            piece = vboard.piece_at(from_sq)
+            promo_rank = 7 if player_color == chess.WHITE else 0
+            if (
+                piece is None
+                or piece.color != player_color
+                or piece.piece_type != chess.PAWN
+                or chess.square_rank(to_sq) != promo_rank
+                or to_sq not in premove_targets_from(vboard, from_sq, player_color)
+            ):
+                self._promotion = None
+                self._promotion_is_premove = False
+                self._promotion_color = None
+                self._promotion_hover = None
+        if self._premove_selected is not None:
+            piece = vboard.piece_at(self._premove_selected)
+            if piece is not None and piece.color == player_color:
+                self._premove_targets = premove_targets_from(
+                    vboard, self._premove_selected, player_color
+                )
+            else:
+                self._premove_selected = None
+                self._premove_targets = []
+                if self._drag_is_premove:
+                    self.cancel_drag()
 
     def promote_premove_selection(self, player_color: chess.Color) -> None:
         """Convert an in-progress premove selection or promotion picker into live state."""
-        if self._game is None or self._premove is not None:
+        if self._game is None or self._premove_queue:
             return
         if self._promotion is not None and self._promotion_is_premove:
             from_sq, to_sq = self._promotion
             if self._game.is_promotion_move(from_sq, to_sq):
                 self._promotion_is_premove = False
+                self._promotion_color = player_color
                 self._premove_selected = None
                 self._premove_targets = []
                 self.select_square(from_sq)
@@ -969,6 +1152,7 @@ class AnimatedBoard:
             else:
                 self._promotion = None
                 self._promotion_is_premove = False
+                self._promotion_color = None
                 self._promotion_hover = None
                 self._premove_selected = None
                 self._premove_targets = []
@@ -983,6 +1167,7 @@ class AnimatedBoard:
             self.select_square(sq)
             if self._drag_origin == sq:
                 self._drag_is_premove = False
+                self._drag_origin_is_real_piece = True
         else:
             if self._drag_origin == sq:
                 self.cancel_drag()
@@ -1010,6 +1195,7 @@ class AnimatedBoard:
         self._capture_targets = set()
         if not self._promotion_is_premove:
             self._promotion = None
+            self._promotion_color = None
             self._promotion_hover = None
         self._hint_squares = None
 
@@ -1017,9 +1203,12 @@ class AnimatedBoard:
         """Reset selection, premove, drag, review snapshot, promotion overlay, and animations."""
         self._promotion = None
         self._promotion_is_premove = False
+        self._promotion_color = None
         self._promotion_hover = None
         self.clear_selection()
         self.clear_premove()
+        self._premove_cancel_squares = []
+        self._premove_cancel_elapsed = 0.0
         self.cancel_drag()
         self.clear_annotations()
         self._review_board = None
@@ -1035,6 +1224,7 @@ class AnimatedBoard:
         """Close the promotion overlay, keeping the pawn selected."""
         self._promotion = None
         self._promotion_is_premove = False
+        self._promotion_color = None
         self._promotion_hover = None
 
     def update_promotion_hover(self, x: int, y: int) -> None:
@@ -1124,7 +1314,10 @@ class AnimatedBoard:
             if self._game.is_promotion_move(from_sq, square):
                 self._promotion = (from_sq, square)
                 self._promotion_is_premove = False
+                self._promotion_color = player_color
                 self._promotion_hover = None
+                self._promo_anim_elapsed = 0.0
+                self._promo_anim_started = False
                 return None
             self.clear_selection()
             return from_sq, square, None
@@ -1136,13 +1329,28 @@ class AnimatedBoard:
             self.clear_selection()
         return None
 
+    def _queue_premove_step(
+        self, from_sq: int, to_sq: int, promotion: str | None
+    ) -> tuple[int, int, str | None] | None:
+        """Append a validated premove to the queue up to MAX_PREMOVE_QUEUE."""
+        if len(self._premove_queue) >= MAX_PREMOVE_QUEUE:
+            self._premove_selected = None
+            self._premove_targets = []
+            return None
+        step = (from_sq, to_sq, promotion)
+        self._premove_queue.append(step)
+        self._premove_selected = None
+        self._premove_targets = []
+        return step
+
     def handle_premove_click(
         self, x: int, y: int, player_color: chess.Color
     ) -> tuple[int, int, str | None] | None:
-        """Process a left click during the opponent's turn to queue or cancel a premove.
+        """Process a left click during the opponent's turn to queue or cancel premoves.
 
-        Opens the Q/R/B/N promotion picker whenever a pawn premoves to the back rank
-        so the user always chooses the promoted piece.
+        Validates each new premove against the virtual board (current position
+        with all earlier queued premoves applied). Opens the Q/R/B/N promotion
+        picker whenever a virtual pawn premoves to the back rank.
         """
         if self._game is None:
             return None
@@ -1155,42 +1363,50 @@ class AnimatedBoard:
             from_sq, to_sq = self._promotion
             self._promotion = None
             self._promotion_is_premove = False
+            self._promotion_color = None
             self._promotion_hover = None
-            self._premove = (from_sq, to_sq, choice)
-            self._premove_selected = None
-            self._premove_targets = []
-            return self._premove
+            return self._queue_premove_step(from_sq, to_sq, choice)
 
         square = self.pixel_to_square(x, y)
         if square is None:
             self.clear_premove()
             return None
 
+        vboard = self.virtual_premove_board(player_color)
+        assert vboard is not None
+
         if self._premove_selected is not None and square in self._premove_targets:
+            if len(self._premove_queue) >= MAX_PREMOVE_QUEUE:
+                self._premove_selected = None
+                self._premove_targets = []
+                return None
             from_sq = self._premove_selected
-            piece = self._game.piece_at(from_sq)
+            piece = vboard.piece_at(from_sq)
             if piece is not None and piece.piece_type == chess.PAWN:
                 promo_rank = 7 if player_color == chess.WHITE else 0
                 if chess.square_rank(square) == promo_rank:
                     self._promotion = (from_sq, square)
                     self._promotion_is_premove = True
+                    self._promotion_color = player_color
                     self._promotion_hover = None
+                    self._promo_anim_elapsed = 0.0
+                    self._promo_anim_started = False
                     return None
-            self._premove = (from_sq, square, None)
-            self._premove_selected = None
-            self._premove_targets = []
-            return self._premove
+            return self._queue_premove_step(from_sq, square, None)
 
-        piece = self._game.piece_at(square)
-        if (
-            piece is not None
-            and piece.color == player_color
-            and square != self._premove_selected
-        ):
+        piece = vboard.piece_at(square)
+        if piece is not None and piece.color == player_color:
+            if square == self._premove_selected:
+                # Clicking the already-selected square deselects without wiping queued moves
+                self._premove_selected = None
+                self._premove_targets = []
+                return None
+            if len(self._premove_queue) >= MAX_PREMOVE_QUEUE:
+                self._premove_selected = None
+                self._premove_targets = []
+                return None
             self._premove_selected = square
-            self._premove_targets = premove_targets_from(
-                self._game.board, square, player_color
-            )
+            self._premove_targets = premove_targets_from(vboard, square, player_color)
             return None
 
         self.clear_premove()
@@ -1199,30 +1415,57 @@ class AnimatedBoard:
     def begin_drag(
         self, x: int, y: int, player_color: chess.Color, is_premove: bool
     ) -> None:
-        """Track a potential drag starting on a player's piece (activates after 6px move)."""
+        """Track a potential drag starting on a player's piece (activates after 6px move).
+
+        For premove drags, looks up pieces on the virtual premove board so a
+        player can drag either a different piece or chain another move with a
+        piece already moved by an earlier queued premove.
+        """
         self.cancel_drag()
         if self._game is None or self._promotion is not None:
+            return
+        if is_premove and len(self._premove_queue) >= MAX_PREMOVE_QUEUE:
             return
         square = self.pixel_to_square(x, y)
         if square is None:
             return
-        piece = self._game.piece_at(square)
+
+        if is_premove:
+            vboard = self.virtual_premove_board(player_color)
+            piece = vboard.piece_at(square) if vboard is not None else None
+            real_piece = self._game.piece_at(square)
+            origin_is_real = (
+                piece is not None
+                and real_piece is not None
+                and real_piece.color == player_color
+                and real_piece.piece_type == piece.piece_type
+                and all(
+                    from_sq != square and to_sq != square
+                    for from_sq, to_sq, _ in self._premove_queue
+                )
+            )
+        else:
+            piece = self._game.piece_at(square)
+            origin_is_real = True
+
         if piece is not None and piece.color == player_color:
             self._drag_origin = square
             self._drag_start_pos = (x, y)
             self._drag_pos = (x, y)
             self._drag_active = False
             self._drag_is_premove = is_premove
+            self._drag_piece_symbol = piece.symbol()
+            self._drag_origin_is_real_piece = origin_is_real
 
     def update_drag(self, x: int, y: int) -> None:
-        """Update cursor position during a press; activates smooth drag once moved >= 6px."""
+        """Update cursor position during a press; activates smooth drag once moved >= 4px."""
         if self._drag_origin is None:
             return
         self._drag_pos = (x, y)
         if not self._drag_active:
             dx = x - self._drag_start_pos[0]
             dy = y - self._drag_start_pos[1]
-            if dx * dx + dy * dy >= 36:
+            if dx * dx + dy * dy >= 16:
                 self._drag_active = True
 
     def end_drag(
@@ -1257,6 +1500,7 @@ class AnimatedBoard:
                     self._selected = origin
                     self._promotion = (origin, drop_sq)
                     self._promotion_is_premove = False
+                    self._promotion_color = player_color
                     self._promotion_hover = None
                     return "promotion", None
                 self.clear_selection()
@@ -1264,21 +1508,30 @@ class AnimatedBoard:
             return "none", None
 
         if can_premove:
-            targets = premove_targets_from(self._game.board, origin, player_color)
+            if len(self._premove_queue) >= MAX_PREMOVE_QUEUE:
+                self._premove_selected = None
+                self._premove_targets = []
+                return "none", None
+            vboard = self.virtual_premove_board(player_color)
+            assert vboard is not None
+            targets = premove_targets_from(vboard, origin, player_color)
             if drop_sq in targets:
-                piece = self._game.piece_at(origin)
+                piece = vboard.piece_at(origin)
                 if piece is not None and piece.piece_type == chess.PAWN:
                     promo_rank = 7 if player_color == chess.WHITE else 0
                     if chess.square_rank(drop_sq) == promo_rank:
                         self._premove_selected = origin
                         self._promotion = (origin, drop_sq)
                         self._promotion_is_premove = True
+                        self._promotion_color = player_color
                         self._promotion_hover = None
                         return "promotion", None
-                self._premove = (origin, drop_sq, None)
+                queued = self._queue_premove_step(origin, drop_sq, None)
+                if queued is not None:
+                    return "premove", queued
+            else:
                 self._premove_selected = None
                 self._premove_targets = []
-                return "premove", self._premove
         return "none", None
 
     # ------------------------------------------------------------------
@@ -1286,6 +1539,24 @@ class AnimatedBoard:
     # ------------------------------------------------------------------
 
     def _update_move_animation(self, clamped_dt: float) -> None:
+        # Advance promotion overlay entrance fade when open
+        if self._promotion is not None:
+            self._promo_anim_started = True
+            if self._promo_anim_elapsed < PROMOTION_FADE_DURATION:
+                self._promo_anim_elapsed = min(
+                    PROMOTION_FADE_DURATION, self._promo_anim_elapsed + clamped_dt
+                )
+        else:
+            self._promo_anim_elapsed = 0.0
+            self._promo_anim_started = False
+
+        # Advance cosmetic premove-cancel flash fade-out
+        if self._premove_cancel_squares:
+            self._premove_cancel_elapsed += clamped_dt
+            if self._premove_cancel_elapsed >= PREMOVE_CANCEL_FLASH_DURATION:
+                self._premove_cancel_squares = []
+                self._premove_cancel_elapsed = 0.0
+
         # Advance cosmetic capture fade-out
         if self._capture_fade is not None:
             sym, sq, elapsed, surf = self._capture_fade
@@ -1374,6 +1645,16 @@ class AnimatedBoard:
             pygame.Surface((sq, sq), pygame.SRCALPHA), alpha=True
         )
         self._premove_surf.fill(_PREMOVE_COLOR)
+
+        self._premove_queued_surf = _convert_surface(
+            pygame.Surface((sq, sq), pygame.SRCALPHA), alpha=True
+        )
+        self._premove_queued_surf.fill(_PREMOVE_QUEUED_COLOR)
+
+        self._premove_cancel_surf = _convert_surface(
+            pygame.Surface((sq, sq), pygame.SRCALPHA), alpha=True
+        )
+        self._premove_cancel_surf.fill(_PREMOVE_CANCEL_FLASH_COLOR)
 
         self._premove_dot_surf = _convert_surface(
             pygame.Surface((sq, sq), pygame.SRCALPHA), alpha=True
@@ -1471,23 +1752,34 @@ class AnimatedBoard:
             glyph = self._get_piece_surface(symbol)
         surface.blit(glyph, glyph.get_rect(center=(round(center[0]), round(center[1]))))
 
-    def _render_single_arrow(
+    def _render_arrow_rgba(
         self,
         from_sq: int,
         to_sq: int,
-        color_name: str,
+        rgb: tuple[int, int, int],
+        body_alpha: int,
+        head_alpha: int,
         *,
-        is_preview: bool = False,
+        supersample: int = 2,
     ) -> tuple[pygame.Surface, tuple[int, int]] | None:
-        """Rasterize one smooth anti-aliased arrow clipped strictly to the 8x8 board.
-
-        Returns `(surface, (board_local_x, board_local_y))` or None if degenerate.
-        Uses 2x supersampling on a tight bounding box so diagonal edges are crisp
-        and the rounded tail + shaft join the triangular arrowhead with zero seam.
-        """
+        """Rasterize and cache one anti-aliased arrow clipped strictly to the 8x8 board."""
         if from_sq == to_sq:
             return None
         sq = self._sq
+        cache_key = (
+            from_sq,
+            to_sq,
+            rgb,
+            body_alpha,
+            head_alpha,
+            sq,
+            self._flipped,
+            supersample,
+        )
+        cached = self._single_arrow_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
         board_px = sq * 8
         fx, fy = self._square_center(from_sq)
         tx, ty = self._square_center(to_sq)
@@ -1578,27 +1870,60 @@ class AnimatedBoard:
         if bw <= 0 or bh <= 0:
             return None
 
+        ss = max(1, supersample)
+        if ss > 1:
+            hi_surf = pygame.Surface((bw * ss, bh * ss), pygame.SRCALPHA)
+            hi_shafts = [
+                [((pt[0] - min_x) * ss, (pt[1] - min_y) * ss) for pt in poly]
+                for poly in shaft_polys
+            ]
+            hi_head = [((pt[0] - min_x) * ss, (pt[1] - min_y) * ss) for pt in head_pts]
+            for hi_shaft in hi_shafts:
+                pygame.draw.polygon(hi_surf, (*rgb, body_alpha), hi_shaft)
+            pygame.draw.polygon(hi_surf, (*rgb, head_alpha), hi_head)
+            arrow_surf = _convert_surface(
+                pygame.transform.smoothscale(hi_surf, (bw, bh)), alpha=True
+            )
+        else:
+            raw_surf = pygame.Surface((bw, bh), pygame.SRCALPHA)
+            lo_shafts = [
+                [(pt[0] - min_x, pt[1] - min_y) for pt in poly]
+                for poly in shaft_polys
+            ]
+            lo_head = [(pt[0] - min_x, pt[1] - min_y) for pt in head_pts]
+            for lo_shaft in lo_shafts:
+                pygame.draw.polygon(raw_surf, (*rgb, body_alpha), lo_shaft)
+            pygame.draw.polygon(raw_surf, (*rgb, head_alpha), lo_head)
+            arrow_surf = _convert_surface(raw_surf, alpha=True)
+
+        packed = (arrow_surf, (min_x, min_y))
+        if len(self._single_arrow_cache) >= _SINGLE_ARROW_CACHE_MAX:
+            oldest = next(iter(self._single_arrow_cache))
+            self._single_arrow_cache.pop(oldest, None)
+        self._single_arrow_cache[cache_key] = packed
+        return packed
+
+    def _render_single_arrow(
+        self,
+        from_sq: int,
+        to_sq: int,
+        color_name: str,
+        *,
+        is_preview: bool = False,
+    ) -> tuple[pygame.Surface, tuple[int, int]] | None:
+        """Rasterize one annotation arrow clipped strictly to the 8x8 board."""
         rgb = ANNOTATION_ARROW_COLORS.get(color_name, ANNOTATION_COLOR_ORANGE)
         alpha_scale = ANNOTATION_ARROW_PREVIEW_SCALE if is_preview else 1.0
         body_alpha = max(1, min(255, int(round(ANNOTATION_ARROW_BODY_ALPHA * alpha_scale))))
         head_alpha = max(1, min(255, int(round(ANNOTATION_ARROW_HEAD_ALPHA * alpha_scale))))
-
-        ss = 2  # 2x supersampling for clean anti-aliased edges
-        hi_surf = pygame.Surface((bw * ss, bh * ss), pygame.SRCALPHA)
-        hi_shafts = [
-            [((pt[0] - min_x) * ss, (pt[1] - min_y) * ss) for pt in poly]
-            for poly in shaft_polys
-        ]
-        hi_head = [((pt[0] - min_x) * ss, (pt[1] - min_y) * ss) for pt in head_pts]
-
-        for hi_shaft in hi_shafts:
-            pygame.draw.polygon(hi_surf, (*rgb, body_alpha), hi_shaft)
-        pygame.draw.polygon(hi_surf, (*rgb, head_alpha), hi_head)
-
-        arrow_surf = _convert_surface(
-            pygame.transform.smoothscale(hi_surf, (bw, bh)), alpha=True
+        return self._render_arrow_rgba(
+            from_sq,
+            to_sq,
+            rgb,
+            body_alpha,
+            head_alpha,
+            supersample=1 if is_preview else 2,
         )
-        return arrow_surf, (min_x, min_y)
 
     def _draw_square_annotations(self, surface: pygame.Surface) -> None:
         """Blit cached translucent square highlight overlays."""
@@ -1708,9 +2033,24 @@ class AnimatedBoard:
         if self._selected is not None:
             surface.blit(self._select_surf, self.square_to_pixel(self._selected))
 
-        if self._premove is not None:
-            surface.blit(self._premove_surf, self.square_to_pixel(self._premove[0]))
-            surface.blit(self._premove_surf, self.square_to_pixel(self._premove[1]))
+        if self._premove_cancel_squares:
+            ct = min(
+                1.0,
+                self._premove_cancel_elapsed / max(PREMOVE_CANCEL_FLASH_DURATION, 1e-6),
+            )
+            eased_ct = ease_progress(ct, "ease_out_cubic")
+            self._premove_cancel_surf.set_alpha(max(0, round(255 * (1.0 - eased_ct))))
+            for sq in self._premove_cancel_squares:
+                surface.blit(self._premove_cancel_surf, self.square_to_pixel(sq))
+
+        if self._premove_queue:
+            drawn_pm_squares: set[int] = set()
+            for idx, (pm_from, pm_to, _pm_promo) in enumerate(self._premove_queue):
+                tile = self._premove_surf if idx == 0 else self._premove_queued_surf
+                for sq in (pm_from, pm_to):
+                    if sq not in drawn_pm_squares:
+                        drawn_pm_squares.add(sq)
+                        surface.blit(tile, self.square_to_pixel(sq))
 
         if self._premove_selected is not None:
             surface.blit(
@@ -1734,11 +2074,16 @@ class AnimatedBoard:
             _, cap_sq, cap_elapsed, cap_surf = self._capture_fade
             if self._move_anim is None or cap_sq != self._move_anim.from_square:
                 fade_t = min(1.0, cap_elapsed / max(CAPTURE_FADE_DURATION, 1e-6))
-                cap_surf.set_alpha(max(0, round(255 * (1.0 - fade_t))))
+                fade_e = ease_progress(fade_t, "ease_out_cubic")
+                cap_surf.set_alpha(max(0, round(255 * (1.0 - fade_e))))
                 cx, cy = self._square_center(cap_sq)
                 surface.blit(cap_surf, cap_surf.get_rect(center=(round(cx), round(cy))))
 
-        drag_hide_sq = self._drag_origin if self.is_dragging else None
+        drag_hide_sq = (
+            self._drag_origin
+            if (self.is_dragging and self._drag_origin_is_real_piece)
+            else None
+        )
         for square in chess.SQUARES:
             if square in hidden or square == drag_hide_sq:
                 continue
@@ -1757,8 +2102,11 @@ class AnimatedBoard:
             self._draw_move_animation(surface, self._move_anim)
 
         if self.is_dragging and self._drag_origin is not None:
-            drag_piece = game.board.piece_at(self._drag_origin)
-            if drag_piece is not None:
+            drag_sym = self._drag_piece_symbol
+            if drag_sym is None:
+                drag_piece = game.board.piece_at(self._drag_origin)
+                drag_sym = drag_piece.symbol() if drag_piece is not None else None
+            if drag_sym is not None:
                 dx, dy = self._drag_pos
                 self._lift_shadow_surf.set_alpha(120)
                 surface.blit(
@@ -1767,7 +2115,7 @@ class AnimatedBoard:
                         center=(dx, dy + round(self._sq * 0.34))
                     ),
                 )
-                self._blit_piece_centered(surface, drag_piece.symbol(), (dx, dy))
+                self._blit_piece_centered(surface, drag_sym, (dx, dy))
 
         self._draw_arrow_annotations(surface)
 
@@ -1817,9 +2165,21 @@ class AnimatedBoard:
 
     def _draw_promotion_overlay(self, surface: pygame.Surface) -> None:
         assert self._game is not None and self._promotion is not None
-        surface.blit(self._promo_dim_surf, (self._ox, self._oy))
-        pawn = self._game.piece_at(self._promotion[0])
-        white = pawn is None or pawn.color == chess.WHITE
+        if self._promo_anim_started and self._promo_anim_elapsed < PROMOTION_FADE_DURATION:
+            eased = ease_progress(
+                self._promo_anim_elapsed / max(PROMOTION_FADE_DURATION, 1e-6),
+                "ease_out_cubic",
+            )
+            self._promo_dim_surf.set_alpha(max(0, min(255, round(255 * eased))))
+            surface.blit(self._promo_dim_surf, (self._ox, self._oy))
+            self._promo_dim_surf.set_alpha(255)
+        else:
+            surface.blit(self._promo_dim_surf, (self._ox, self._oy))
+        if self._promotion_color is not None:
+            white = self._promotion_color == chess.WHITE
+        else:
+            pawn = self._game.piece_at(self._promotion[0])
+            white = pawn is None or pawn.color == chess.WHITE
         for choice, rect in self.promotion_rects():
             hovered = choice == self._promotion_hover
             tile, pad = self._promo_tile_surface(rect.width, rect.height, hovered)

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import random
 import sys
+import threading
 
 import chess
 import numpy as np
@@ -28,7 +29,13 @@ from chess_logic.chess_game import (
     TimeControlPreset,
     format_clock_seconds,
 )
-from others.config import ASSETS_DIR, OPENINGS_TSV_PATH
+from others.config import (
+    ASSETS_DIR,
+    MONO_FONT_FAMILY,
+    OPENINGS_TSV_PATH,
+    SYMBOL_FONT_FAMILY,
+    UI_FONT_FAMILY,
+)
 from screens.base_screen import BaseScreen
 from ui.animated_board import (
     AnimatedBoard,
@@ -265,41 +272,53 @@ REV_ICON_DISABLED = (94, 90, 86)        # muted disabled nav icon
 REV_SCROLL_THUMB = (78, 75, 71)         # subtle warm scrollbar thumb
 
 
+_TC_FONT_PATH_CACHE: dict[str, str | None] = {}
+
+
 def _load_tc_font(size: int, weight: str = "regular") -> pygame.font.Font:
     """Load Inter / Manrope / Noto Sans / Plus Jakarta Sans (with real-weight Segoe UI fallback)."""
     size = max(10, size)
-    if weight == "bold":
-        for family in ("Inter", "Manrope", "Noto Sans", "Plus Jakarta Sans", "Segoe UI"):
-            path = pygame.font.match_font(family, bold=True)
-            if path:
-                return pygame.font.Font(path, size)
-        return pygame.font.SysFont("Segoe UI", size, bold=True)
-    if weight == "semibold":
-        for family in (
-            "Inter SemiBold",
-            "Manrope SemiBold",
-            "Noto Sans SemiBold",
-            "Plus Jakarta Sans SemiBold",
-            "Segoe UI Semibold",
-            "Inter",
-            "Manrope",
-            "Noto Sans",
-            "Plus Jakarta Sans",
-            "Segoe UI",
-        ):
-            path = pygame.font.match_font(family)
-            if path:
-                return pygame.font.Font(path, size)
-        return pygame.font.SysFont("Segoe UI", size, bold=True)
-    for family in ("Inter", "Manrope", "Noto Sans", "Plus Jakarta Sans", "Segoe UI"):
-        path = pygame.font.match_font(family)
-        if path:
-            if path.lower().endswith("segoeuil.ttf"):
-                alt = Path(path).with_name("segoeui.ttf")
-                if alt.is_file():
-                    return pygame.font.Font(str(alt), size)
-            return pygame.font.Font(path, size)
-    return pygame.font.SysFont("Segoe UI", size)
+    if weight not in _TC_FONT_PATH_CACHE:
+        resolved: str | None = None
+        if weight == "bold":
+            for family in ("Inter", "Manrope", "Noto Sans", "Plus Jakarta Sans", "Segoe UI"):
+                path = pygame.font.match_font(family, bold=True)
+                if path:
+                    resolved = path
+                    break
+        elif weight == "semibold":
+            for family in (
+                "Inter SemiBold",
+                "Manrope SemiBold",
+                "Noto Sans SemiBold",
+                "Plus Jakarta Sans SemiBold",
+                "Segoe UI Semibold",
+                "Inter",
+                "Manrope",
+                "Noto Sans",
+                "Plus Jakarta Sans",
+                "Segoe UI",
+            ):
+                path = pygame.font.match_font(family)
+                if path:
+                    resolved = path
+                    break
+        else:
+            for family in ("Inter", "Manrope", "Noto Sans", "Plus Jakarta Sans", "Segoe UI"):
+                path = pygame.font.match_font(family)
+                if path:
+                    if path.lower().endswith("segoeuil.ttf"):
+                        alt = Path(path).with_name("segoeui.ttf")
+                        if alt.is_file():
+                            path = str(alt)
+                    resolved = path
+                    break
+        _TC_FONT_PATH_CACHE[weight] = resolved
+
+    font_path = _TC_FONT_PATH_CACHE[weight]
+    if font_path:
+        return pygame.font.Font(font_path, size)
+    return pygame.font.SysFont(UI_FONT_FAMILY, size, bold=(weight != "regular"))
 
 
 # ── Modern Game Over Dialog design constants ─────────────────────────
@@ -635,6 +654,140 @@ class GameScreen(BaseScreen):
     """Configure a bot match, then play it on an interactive board."""
 
     _asset_cache: dict[tuple[str, tuple[int, int]], pygame.Surface] = {}
+    _raw_image_cache: dict[str, pygame.Surface] = {}
+    _preprocessed_cache: dict[str, pygame.Surface] = {}
+    _dialog_font_path_cache: dict[str, str | None] = {}
+    _preload_started: bool = False
+    _preload_lock = threading.Lock()
+
+    @classmethod
+    def _get_raw_image(cls, filename: str) -> pygame.Surface:
+        """Return a decoded software Surface for *filename*, sharing OpponentSelect cache."""
+        cached = cls._raw_image_cache.get(filename)
+        if cached is not None:
+            return cached
+        try:
+            from screens.opponent_select import OpponentSelectScreen
+
+            opp_raw = OpponentSelectScreen._raw_avatar_cache.get(filename)
+            if opp_raw is not None:
+                cls._raw_image_cache[filename] = opp_raw
+                return opp_raw
+        except Exception:
+            pass
+        loaded = pygame.image.load(str(ASSETS_DIR / filename))
+        cls._raw_image_cache[filename] = loaded
+        return loaded
+
+    @classmethod
+    def _prepare_rapid_source(cls) -> pygame.Surface:
+        """Crop and strip white background from rapid.png once (thread-safe software surface)."""
+        key = "rapid_stripped"
+        cached = cls._preprocessed_cache.get(key)
+        if cached is not None:
+            return cached
+        loaded = cls._get_raw_image("rapid.png")
+        w, h = loaded.get_size()
+        side = min(w, h)
+        crop = pygame.Rect((w - side) // 2, (h - side) // 2, side, side)
+        surf = pygame.Surface((side, side), pygame.SRCALPHA)
+        surf.blit(loaded, (0, 0), area=crop)
+        cls._remove_edge_white_background(surf)
+        cls._preprocessed_cache[key] = surf
+        return surf
+
+    @classmethod
+    def _prepare_flag_source(cls) -> pygame.Surface:
+        """Crop and strip white background from philippine.png once (thread-safe software surface)."""
+        key = "philippine_stripped"
+        cached = cls._preprocessed_cache.get(key)
+        if cached is not None:
+            return cached
+        loaded = cls._get_raw_image("philippine.png")
+        w, h = loaded.get_size()
+        crop = pygame.Rect(0, round(h * 0.15), w, round(h * 0.70))
+        surf = pygame.Surface(crop.size, pygame.SRCALPHA)
+        surf.blit(loaded, (0, 0), area=crop)
+        cls._remove_edge_white_background(surf)
+        cls._preprocessed_cache[key] = surf
+        return surf
+
+    @classmethod
+    def _prepare_stopwatch_source(cls) -> pygame.Surface | None:
+        """Decode and strip white background from timecontrol.png once (thread-safe)."""
+        key = "stopwatch_stripped"
+        cached = cls._preprocessed_cache.get(key)
+        if cached is not None:
+            return cached
+        icon_path = ASSETS_DIR / TC_STOPWATCH_ICON_FILE
+        if not icon_path.is_file():
+            return None
+        loaded = cls._get_raw_image(TC_STOPWATCH_ICON_FILE)
+        raw = pygame.Surface(loaded.get_size(), pygame.SRCALPHA)
+        raw.blit(loaded, (0, 0))
+        cls._strip_white_stopwatch_background(raw)
+        bbox = raw.get_bounding_rect(min_alpha=12)
+        if bbox.width > 0 and bbox.height > 0:
+            raw = raw.subsurface(bbox).copy()
+        cls._preprocessed_cache[key] = raw
+        return raw
+
+    @classmethod
+    def preload_assets(cls) -> None:
+        """Decode & preprocess heavy GameScreen assets off the main thread at startup."""
+        with cls._preload_lock:
+            if cls._preload_started:
+                return
+            cls._preload_started = True
+
+        def _worker() -> None:
+            asset_files = (
+                "bullet.jpg",
+                "blitz.webp",
+                "rapid.png",
+                "philippine.png",
+                TC_STOPWATCH_ICON_FILE,
+                "resign.png",
+                "restart.jpg",
+                "newgame",
+                DIALOG_ROBOT_ICON_FILE,
+                "sickken.png",
+                "focusken.png",
+                "conditionken.jpg",
+            )
+            for fname in asset_files:
+                if fname in cls._raw_image_cache:
+                    continue
+                path = ASSETS_DIR / fname
+                if path.is_file():
+                    try:
+                        cls._get_raw_image(fname)
+                    except Exception:
+                        pass
+            for prep in (
+                cls._prepare_rapid_source,
+                cls._prepare_flag_source,
+                cls._prepare_stopwatch_source,
+            ):
+                try:
+                    prep()
+                except Exception:
+                    pass
+            # Also warm SVG XML strings so board creation never touches disk
+            try:
+                from ui.animated_board import _PIECE_SVG_MAP, _SVG_XML_CACHE
+
+                for svg_name in _PIECE_SVG_MAP.values():
+                    svg_path = ASSETS_DIR / svg_name
+                    key = str(svg_path)
+                    if key not in _SVG_XML_CACHE and svg_path.is_file():
+                        _SVG_XML_CACHE[key] = svg_path.read_text(encoding="utf-8")
+            except Exception:
+                pass
+
+        threading.Thread(
+            target=_worker, name="game-asset-preload", daemon=True
+        ).start()
 
     def __init__(
         self,
@@ -642,6 +795,7 @@ class GameScreen(BaseScreen):
         opponent: dict[str, object],
         premove_enabled: bool = True,
         sound_manager: SoundManager | None = None,
+        defer_greeting: bool = False,
     ) -> None:
         super().__init__(screen)
         self._scale = min(self.width / 1280, self.height / 720)
@@ -680,6 +834,7 @@ class GameScreen(BaseScreen):
         self._result_text: str | None = None
         self._notice_text: str | None = None
         self._notice_timer = 0.0
+        self._fallback_notified: bool = False
         self._chat_text = self._opponent_tagline
         self._reduced_motion = _prefers_reduced_motion()
         self._last_bubble_msg = self._opponent_tagline
@@ -693,10 +848,19 @@ class GameScreen(BaseScreen):
             ),
             stop_audio=self._sound_manager.stop_voice,
         )
-        self._speech.show_setup_greeting(fallback_text=self._opponent_tagline)
+        # Defer greeting voice/bubble until after layout init (and screen transition when defer_greeting=True)
+        self._defer_greeting: bool = bool(defer_greeting)
+        self._setup_greeting_pending: bool = bool(defer_greeting)
         self._bubble_render_cache: dict[
             tuple[str, int, float],
-            tuple[pygame.Surface, pygame.Rect, int, int, int],
+            tuple[pygame.Surface, pygame.Surface, pygame.Rect, int, int, int],
+        ] = {}
+        self._bubble_work_canvas: pygame.Surface | None = None
+        self._bubble_text_canvas: pygame.Surface | None = None
+        self._tc_dropdown_canvas: pygame.Surface | None = None
+        self._resign_btn_grad_cache: dict[
+            tuple[int, int, tuple[int, int, int], tuple[int, int, int], int],
+            pygame.Surface,
         ] = {}
         self._player_move_count: int = 0
         self._pending_player_eval_ctx: dict[str, object] | None = None
@@ -742,25 +906,25 @@ class GameScreen(BaseScreen):
         self._board.attach_game(self._game, flipped=False)
         # ── fonts ─────────────────────────────────────────────────────
         self._font_header = pygame.font.SysFont(
-            "Segoe UI", max(16, int(19 * self._scale)), bold=True
+            UI_FONT_FAMILY, max(16, int(19 * self._scale)), bold=True
         )
         self._font_name = pygame.font.SysFont(
-            "Segoe UI", max(15, int(20 * self._scale)), bold=True
+            UI_FONT_FAMILY, max(15, int(20 * self._scale)), bold=True
         )
         self._font_bar = pygame.font.SysFont(
-            "Segoe UI", max(14, int(16 * self._scale)), bold=True
+            UI_FONT_FAMILY, max(14, int(16 * self._scale)), bold=True
         )
         self._font_elo = pygame.font.SysFont(
-            "Segoe UI", max(12, int(14 * self._scale)), bold=True
+            UI_FONT_FAMILY, max(12, int(14 * self._scale)), bold=True
         )
         self._font_label = pygame.font.SysFont(
-            "Segoe UI", max(12, int(13 * self._scale)), bold=True
+            UI_FONT_FAMILY, max(12, int(13 * self._scale)), bold=True
         )
         self._font_body = pygame.font.SysFont(
-            "Segoe UI", max(12, int(14 * self._scale))
+            UI_FONT_FAMILY, max(12, int(14 * self._scale))
         )
         self._font_small = pygame.font.SysFont(
-            "Segoe UI", max(11, int(12 * self._scale)), bold=True
+            UI_FONT_FAMILY, max(11, int(12 * self._scale)), bold=True
         )
         self._font_opening = _load_tc_font(max(11, round(12.5 * self._scale)), "semibold")
         self._font_opening_compact = _load_tc_font(max(10, round(11 * self._scale)), "semibold")
@@ -772,34 +936,34 @@ class GameScreen(BaseScreen):
         self._font_moves = _load_tc_font(move_font_px, "semibold")
         self._font_move_num = _load_tc_font(move_num_px, "regular")
         self._font_symbol = pygame.font.SysFont(
-            "Segoe UI Symbol", max(13, int(15 * self._scale))
+            SYMBOL_FONT_FAMILY, max(13, int(15 * self._scale))
         )
         self._font_choice = pygame.font.SysFont(
-            "Segoe UI", max(12, int(14 * self._scale)), bold=True
+            UI_FONT_FAMILY, max(12, int(14 * self._scale)), bold=True
         )
         self._font_clock = pygame.font.SysFont(
-            "Consolas", max(14, int(18 * self._scale)), bold=True
+            MONO_FONT_FAMILY, max(14, int(18 * self._scale)), bold=True
         )
         self._font_play = pygame.font.SysFont(
-            "Segoe UI", max(18, int(22 * self._scale)), bold=True
+            UI_FONT_FAMILY, max(18, int(22 * self._scale)), bold=True
         )
         self._font_setup_header = pygame.font.SysFont(
-            "Segoe UI",
+            UI_FONT_FAMILY,
             max(SETUP_MIN_HEADER_FONT_SIZE, round(SETUP_HEADER_FONT_SIZE * self._scale)),
             bold=True,
         )
         self._font_setup_name = pygame.font.SysFont(
-            "Segoe UI",
+            UI_FONT_FAMILY,
             max(SETUP_MIN_NAME_FONT_SIZE, round(SETUP_NAME_FONT_SIZE * self._scale)),
             bold=True,
         )
         self._font_setup_elo = pygame.font.SysFont(
-            "Segoe UI",
+            UI_FONT_FAMILY,
             max(SETUP_MIN_ELO_FONT_SIZE, round(SETUP_ELO_FONT_SIZE * self._scale)),
             bold=True,
         )
         self._font_setup_label = pygame.font.SysFont(
-            "Segoe UI",
+            UI_FONT_FAMILY,
             max(
                 SETUP_MIN_SECTION_FONT_SIZE,
                 round(SETUP_SECTION_FONT_SIZE * self._scale),
@@ -814,7 +978,7 @@ class GameScreen(BaseScreen):
             "regular",
         )
         self._font_setup_choice = pygame.font.SysFont(
-            "Segoe UI",
+            UI_FONT_FAMILY,
             max(
                 SETUP_MIN_CHOICE_FONT_SIZE,
                 round(SETUP_CHOICE_FONT_SIZE * self._scale),
@@ -822,7 +986,7 @@ class GameScreen(BaseScreen):
             bold=True,
         )
         self._font_setup_play = pygame.font.SysFont(
-            "Segoe UI",
+            UI_FONT_FAMILY,
             max(SETUP_MIN_PLAY_FONT_SIZE, round(SETUP_PLAY_FONT_SIZE * self._scale)),
             bold=True,
         )
@@ -1319,13 +1483,25 @@ class GameScreen(BaseScreen):
         self._build_endgame_dialog_layout()
         self._build_resign_confirm_layout()
 
+        # Trigger greeting only AFTER the entire screen & assets are ready
+        # (when defer_greeting=True, App calls on_transition_complete() once fade-in finishes).
+        if not self._defer_greeting:
+            self._speech.show_setup_greeting(fallback_text=self._opponent_tagline)
+
+    def on_transition_complete(self) -> None:
+        """Start setup greeting bubble & voice once the screen has smoothly faded into view."""
+        if self._setup_greeting_pending and not self._game_started:
+            self._setup_greeting_pending = False
+            self._speech.show_setup_greeting(fallback_text=self._opponent_tagline)
+
     @classmethod
     def _load_avatar(cls, filename: str, size: int) -> pygame.Surface:
         cache_key = (f"avatar:{filename}", (size, size))
         if cache_key in cls._asset_cache:
             return cls._asset_cache[cache_key]
 
-        image = pygame.image.load(str(ASSETS_DIR / filename)).convert_alpha()
+        raw = cls._get_raw_image(filename)
+        image = raw.convert_alpha() if pygame.display.get_surface() is not None else raw.copy()
         width, height = image.get_size()
         scale = max(size / width, size / height)
         image = pygame.transform.smoothscale(
@@ -1337,6 +1513,11 @@ class GameScreen(BaseScreen):
         mask = pygame.Surface((size, size), pygame.SRCALPHA)
         pygame.draw.circle(mask, (255, 255, 255, 255), (size // 2, size // 2), size // 2)
         avatar.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+        if pygame.display.get_surface() is not None:
+            try:
+                avatar = avatar.convert_alpha()
+            except pygame.error:
+                pass
         cls._asset_cache[cache_key] = avatar
         return avatar
 
@@ -1346,26 +1527,26 @@ class GameScreen(BaseScreen):
         if cache_key in cls._asset_cache:
             return cls._asset_cache[cache_key]
 
-        image = pygame.image.load(str(ASSETS_DIR / filename)).convert_alpha()
-        width, height = image.get_size()
-        if filename == "bullet.jpg":
-            work_side = max(128, size * 6)
-            if width > work_side or height > work_side:
-                scale = work_side / max(width, height)
-                image = pygame.transform.smoothscale(
-                    image,
-                    (max(1, round(width * scale)), max(1, round(height * scale))),
-                )
-            corner_r, corner_g, corner_b, _ = image.get_at((0, 0))
-            if min(corner_r, corner_g, corner_b) > 120:
-                cls._remove_checkerboard_background(image)
-            else:
-                cls._remove_dark_background(image)
-        elif filename == "rapid.png":
-            side = min(width, height)
-            crop = pygame.Rect((width - side) // 2, (height - side) // 2, side, side)
-            image = image.subsurface(crop).copy()
-            cls._remove_edge_white_background(image)
+        if filename == "rapid.png":
+            pre = cls._prepare_rapid_source()
+            image = pre.convert_alpha() if pygame.display.get_surface() is not None else pre.copy()
+        else:
+            raw = cls._get_raw_image(filename)
+            image = raw.convert_alpha() if pygame.display.get_surface() is not None else raw.copy()
+            width, height = image.get_size()
+            if filename == "bullet.jpg":
+                work_side = max(128, size * 6)
+                if width > work_side or height > work_side:
+                    scale = work_side / max(width, height)
+                    image = pygame.transform.smoothscale(
+                        image,
+                        (max(1, round(width * scale)), max(1, round(height * scale))),
+                    )
+                corner_r, corner_g, corner_b, _ = image.get_at((0, 0))
+                if min(corner_r, corner_g, corner_b) > 120:
+                    cls._remove_checkerboard_background(image)
+                else:
+                    cls._remove_dark_background(image)
 
         bounds = image.get_bounding_rect(min_alpha=24)
         if bounds.width > 0 and bounds.height > 0:
@@ -1379,6 +1560,11 @@ class GameScreen(BaseScreen):
 
         icon = pygame.Surface((size, size), pygame.SRCALPHA)
         icon.blit(scaled_img, scaled_img.get_rect(center=(size // 2, size // 2)))
+        if pygame.display.get_surface() is not None:
+            try:
+                icon = icon.convert_alpha()
+            except pygame.error:
+                pass
         cls._asset_cache[cache_key] = icon
         return icon
 
@@ -1394,7 +1580,8 @@ class GameScreen(BaseScreen):
         if cache_key in cls._asset_cache:
             return cls._asset_cache[cache_key]
 
-        image = pygame.image.load(str(ASSETS_DIR / filename)).convert_alpha()
+        raw = cls._get_raw_image(filename)
+        image = raw.convert_alpha() if pygame.display.get_surface() is not None else raw.copy()
         rgb = pygame.surfarray.array3d(image).astype(np.float32)
         src_alpha = pygame.surfarray.array_alpha(image).astype(np.float32)
 
@@ -1427,6 +1614,11 @@ class GameScreen(BaseScreen):
 
         icon = pygame.Surface((size, size), pygame.SRCALPHA)
         icon.blit(scaled_img, scaled_img.get_rect(center=(size // 2, size // 2)))
+        if pygame.display.get_surface() is not None:
+            try:
+                icon = icon.convert_alpha()
+            except pygame.error:
+                pass
         cls._asset_cache[cache_key] = icon
         return icon
 
@@ -1438,14 +1630,14 @@ class GameScreen(BaseScreen):
         if cache_key in cls._asset_cache:
             return cls._asset_cache[cache_key]
 
-        image = pygame.image.load(
-            str(ASSETS_DIR / "philippine.png")
-        ).convert_alpha()
-        width, height = image.get_size()
-        crop = pygame.Rect(0, round(height * 0.15), width, round(height * 0.70))
-        image = image.subsurface(crop).copy()
-        cls._remove_edge_white_background(image)
+        pre = cls._prepare_flag_source()
+        image = pre.convert_alpha() if pygame.display.get_surface() is not None else pre
         flag = pygame.transform.smoothscale(image, size)
+        if pygame.display.get_surface() is not None:
+            try:
+                flag = flag.convert_alpha()
+            except pygame.error:
+                pass
         cls._asset_cache[cache_key] = flag
         return flag
 
@@ -1470,37 +1662,56 @@ class GameScreen(BaseScreen):
 
     @staticmethod
     def _remove_edge_white_background(image: pygame.Surface) -> None:
-        width, height = image.get_size()
-        visited = bytearray(width * height)
-        pending: deque[tuple[int, int]] = deque()
+        rgb = pygame.surfarray.array3d(image)
+        white = np.min(rgb, axis=2) >= 250  # shape (w, h)
+        if not np.any(white):
+            return
+        w, h = white.shape
+        w_bytes = white.tobytes()  # C-order: idx = x * h + y
+        visited = bytearray(w * h)
+        pending: deque[int] = deque()
 
-        def enqueue(x: int, y: int) -> None:
-            index = y * width + x
-            if not visited[index]:
-                visited[index] = 1
-                pending.append((x, y))
-
-        for x in range(width):
-            enqueue(x, 0)
-            enqueue(x, height - 1)
-        for y in range(height):
-            enqueue(0, y)
-            enqueue(width - 1, y)
+        for x in range(w):
+            for y in (0, h - 1):
+                idx = x * h + y
+                if w_bytes[idx] and not visited[idx]:
+                    visited[idx] = 1
+                    pending.append(idx)
+        for y in range(1, h - 1):
+            for x in (0, w - 1):
+                idx = x * h + y
+                if w_bytes[idx] and not visited[idx]:
+                    visited[idx] = 1
+                    pending.append(idx)
 
         while pending:
-            x, y = pending.popleft()
-            red, green, blue, _ = image.get_at((x, y))
-            if min(red, green, blue) < 250:
-                continue
-            image.set_at((x, y), (red, green, blue, 0))
+            idx = pending.popleft()
+            x, y = divmod(idx, h)
             if x > 0:
-                enqueue(x - 1, y)
-            if x + 1 < width:
-                enqueue(x + 1, y)
+                n = idx - h
+                if w_bytes[n] and not visited[n]:
+                    visited[n] = 1
+                    pending.append(n)
+            if x + 1 < w:
+                n = idx + h
+                if w_bytes[n] and not visited[n]:
+                    visited[n] = 1
+                    pending.append(n)
             if y > 0:
-                enqueue(x, y - 1)
-            if y + 1 < height:
-                enqueue(x, y + 1)
+                n = idx - 1
+                if w_bytes[n] and not visited[n]:
+                    visited[n] = 1
+                    pending.append(n)
+            if y + 1 < h:
+                n = idx + 1
+                if w_bytes[n] and not visited[n]:
+                    visited[n] = 1
+                    pending.append(n)
+
+        mask = np.frombuffer(visited, dtype=np.uint8).reshape((w, h)).astype(bool)
+        alpha = pygame.surfarray.pixels_alpha(image)
+        alpha[mask] = 0
+        del alpha
 
     @property
     def selected_time_control(self) -> TimeControlPreset | None:
@@ -1732,8 +1943,12 @@ class GameScreen(BaseScreen):
                 elif self._resign_confirm_anim < 1.0:
                     step = clamped_dt / max(0.01, RESIGN_CONFIRM_ANIM_DURATION)
                     self._resign_confirm_anim = min(1.0, self._resign_confirm_anim + step)
-            else:
-                self._resign_confirm_anim = 0.0
+            elif self._resign_confirm_anim > 0.0:
+                if self._reduced_motion:
+                    self._resign_confirm_anim = 0.0
+                else:
+                    step = clamped_dt / max(0.01, RESIGN_CONFIRM_ANIM_DURATION)
+                    self._resign_confirm_anim = max(0.0, self._resign_confirm_anim - step)
             self._board.update(dt)
             self._try_execute_premove()
             if self._pending_endgame_popup and not self._board.is_animating:
@@ -1753,11 +1968,12 @@ class GameScreen(BaseScreen):
                 self._time_dropdown_anim = min(1.0, self._time_dropdown_anim + dd_step)
             else:
                 self._time_dropdown_anim = max(0.0, self._time_dropdown_anim - dd_step)
-            sel_step = min(TC_SELECT_ANIM_SPEED * clamped_dt, 1.0)
+            sel_step = 1.0 - math.exp(-TC_SELECT_ANIM_SPEED * clamped_dt)
             for value in self._time_buttons:
                 target = 1.0 if value == self._selected_time_control else 0.0
                 cur = self._time_btn_select_t.get(value, target)
-                self._time_btn_select_t[value] = cur + (target - cur) * sel_step
+                nxt = cur + (target - cur) * sel_step
+                self._time_btn_select_t[value] = target if abs(target - nxt) < 1e-4 else nxt
             self._btn_time_dropdown.update(dt)
             self._btn_play.update(dt)
             for button in (*self._time_buttons.values(), *self._side_buttons.values()):
@@ -1788,19 +2004,24 @@ class GameScreen(BaseScreen):
             or self._show_resign_confirm
             or self._show_endgame_popup
             or self.is_reviewing
-            or self._board.premove is not None
+            or self._board.has_premoves
             or self._board.premove_selected is not None
             or self._board.is_annotating
             or self._board.has_annotations
         )
 
     def close(self) -> None:
-        """Stop voice audio, dismiss bubble, clear annotations, and stop bot worker."""
+        """Stop voice audio, dismiss bubble, clear premoves/annotations, and stop bot worker."""
+        self._setup_greeting_pending = False
+        self._board.clear_premove()
         self._board.clear_annotations()
         self._speech.dismiss_immediately()
         self._sound_manager.stop_voice()
         if self._bot_worker is not None:
-            self._bot_worker.stop()
+            try:
+                self._bot_worker.stop(wait=False)
+            except TypeError:
+                self._bot_worker.stop()
         self._bot_worker = None
         self._bot = None
         self._pending_requests.clear()
@@ -1848,6 +2069,8 @@ class GameScreen(BaseScreen):
         self._resign_confirm_anim = 0.0
         self._notice_text = None
         self._notice_timer = 0.0
+        self._fallback_notified = False
+        self._setup_greeting_pending = False
         self._speech.reset_for_match()
         self._chat_text = ""
         self._last_bubble_msg = ""
@@ -1930,7 +2153,7 @@ class GameScreen(BaseScreen):
     def _refresh_result(self) -> None:
         """Lock the board, pause clocks, stop voice/bubble, and reveal result UI."""
         if self._game is not None and self._game.is_game_over:
-            self._close_resign_confirm()
+            self._close_resign_confirm(immediate=True)
             self._speech.dismiss_immediately()
             self._chat_text = ""
             self._last_bubble_msg = ""
@@ -2024,10 +2247,11 @@ class GameScreen(BaseScreen):
         self._show_resign_confirm = True
         self._resign_confirm_anim = 1.0 if self._reduced_motion else 0.0
 
-    def _close_resign_confirm(self) -> None:
-        """Dismiss the resign confirmation popover."""
+    def _close_resign_confirm(self, *, immediate: bool = False) -> None:
+        """Dismiss the resign confirmation popover (smoothly unless immediate=True)."""
         self._show_resign_confirm = False
-        self._resign_confirm_anim = 0.0
+        if immediate or self._reduced_motion:
+            self._resign_confirm_anim = 0.0
 
     def _resign(self) -> None:
         if not self._is_game_active:
@@ -2134,7 +2358,7 @@ class GameScreen(BaseScreen):
                 if self.is_reviewing:
                     self.exit_review()
                     return
-                if self._board.premove is not None or self._board.premove_selected is not None:
+                if self._board.has_premoves or self._board.premove_selected is not None:
                     self._board.clear_premove()
                     return
                 if self._board.has_annotations:
@@ -2151,7 +2375,7 @@ class GameScreen(BaseScreen):
             if self._board.promotion_pending:
                 self._board.cancel_promotion()
                 cancelled_active = True
-            if self._board.premove is not None or self._board.premove_selected is not None:
+            if self._board.has_premoves or self._board.premove_selected is not None:
                 self._board.clear_premove()
                 cancelled_active = True
             if cancelled_active:
@@ -2457,6 +2681,12 @@ class GameScreen(BaseScreen):
         """Whether premoving during the opponent's turn is enabled."""
         return self._premove_enabled
 
+    def set_premove_enabled(self, enabled: bool) -> None:
+        """Enable or disable premoves; clears any queued premoves when turned off."""
+        self._premove_enabled = bool(enabled)
+        if not self._premove_enabled:
+            self._board.clear_premove()
+
     def _can_accept_input(self) -> bool:
         return (
             self._is_game_active
@@ -2483,7 +2713,7 @@ class GameScreen(BaseScreen):
         )
 
     def _try_execute_premove(self) -> None:
-        """Execute a queued premove (or promote premove selection) once bot slide lands."""
+        """Execute the next queued premove (or promote premove selection) once bot slide lands."""
         if (
             not self._is_game_active
             or self._show_endgame_popup
@@ -2495,7 +2725,7 @@ class GameScreen(BaseScreen):
 
         # If the player selected a piece or opened the premove promotion picker before the bot moved,
         # seamlessly promote it to a live selection/picker so their next click plays immediately.
-        if self._board.premove is None:
+        if not self._board.has_premoves:
             if self._board.premove_selected is not None or self._board.promotion_pending:
                 self._board.promote_premove_selection(self._player_color)
             return
@@ -2508,12 +2738,20 @@ class GameScreen(BaseScreen):
         if queued is None:
             return
         from_sq, to_sq, promotion = queued
-        self._apply_player_move(
+        played = self._apply_player_move(
             from_sq,
             to_sq,
             promotion,
             duration_override=PREMOVE_ANIMATION_DURATION,
         )
+        if not played:
+            # Illegal on the real position: clear the ENTIRE remaining queue with a brief cue
+            self._board.clear_premove(
+                flash_cancel=True, extra_flash_squares=(from_sq, to_sq)
+            )
+            return
+        if self._is_game_active:
+            self._board.revalidate_premove_selection(self._player_color)
 
     def _apply_player_move(
         self,
@@ -2523,7 +2761,7 @@ class GameScreen(BaseScreen):
         *,
         animate: bool = True,
         duration_override: float | None = None,
-    ) -> None:
+    ) -> bool:
         assert self._game is not None
         if self.is_reviewing:
             self.exit_review()
@@ -2531,7 +2769,7 @@ class GameScreen(BaseScreen):
         info = self._game.make_move(from_sq, to_sq, promotion)
         if info is None:
             self._board.clear_selection()
-            return
+            return False
         self._sound_manager.play_for_move(
             board_before, info.move, self._game.board, is_player_move=True
         )
@@ -2560,6 +2798,7 @@ class GameScreen(BaseScreen):
         self._sync_move_state(auto_scroll=True)
         self._update_chat_for_move(info)
         self._refresh_result()
+        return True
 
     def _request_idle_player_pre_eval(self) -> None:
         """Silently pre-evaluate the human's turn in the background thread while idle."""
@@ -2577,6 +2816,27 @@ class GameScreen(BaseScreen):
             except Exception:
                 pass
 
+    def _eval_matches_current_move(self, res: object) -> bool:
+        """Verify an async player-move eval strictly matches the current game & move."""
+        if (
+            not self._is_game_active
+            or self._game is None
+            or getattr(res, "generation", None) != self._match_generation
+        ):
+            return False
+        history = self._game.move_history
+        move_ply = getattr(res, "move_ply", -1)
+        if move_ply != len(history) or move_ply <= 0:
+            return False
+        last_info = history[move_ply - 1]
+        res_uci = str(getattr(res, "move_uci", "") or "")
+        if res_uci and last_info.uci != res_uci:
+            return False
+        res_fen = str(getattr(res, "board_before_fen", "") or "")
+        if res_fen and last_info.fen_before and last_info.fen_before != res_fen:
+            return False
+        return True
+
     def _poll_player_eval_results(self) -> None:
         """Drain background move-quality evaluations and fire reaction once player slide ends."""
         if self._bot_worker is not None:
@@ -2586,12 +2846,7 @@ class GameScreen(BaseScreen):
                     res = poll_fn()
                     if res is None:
                         break
-                    if (
-                        res.generation == self._match_generation
-                        and self._is_game_active
-                        and self._game is not None
-                        and res.move_ply == len(self._game.move_history)
-                    ):
+                    if self._eval_matches_current_move(res):
                         self._pending_player_eval_result = res
 
         # Fire reaction only after the player's move animation lands (and before bot moves)
@@ -2599,13 +2854,7 @@ class GameScreen(BaseScreen):
         if pending is None or self._board.is_animating:
             return
         self._pending_player_eval_result = None
-        if (
-            not self._is_game_active
-            or self._game is None
-            or pending.generation != self._match_generation
-            or pending.move_ply != len(self._game.move_history)
-            or pending.event is None
-        ):
+        if not self._eval_matches_current_move(pending) or pending.event is None:
             return
         fired = self._speech.trigger_event(
             pending.event,
@@ -2708,6 +2957,9 @@ class GameScreen(BaseScreen):
                 continue
 
             source = str(getattr(self._bot_worker, "last_move_source", ""))
+            if (failed or source == "fallback") and not self._fallback_notified:
+                self._fallback_notified = True
+                self._show_notice("Stockfish unavailable — fallback bot active")
             is_book = source == "book"
             compute_s = float(getattr(self._bot_worker, "last_compute_seconds", 0.0))
             actual_think = max(self._bot_think_elapsed, compute_s)
@@ -2765,7 +3017,7 @@ class GameScreen(BaseScreen):
         if self._game_started:
             self._draw_started_panel()
             if (
-                self._show_resign_confirm
+                (self._show_resign_confirm or self._resign_confirm_anim > 0.01)
                 and not self._show_endgame_popup
                 and not self._menu.is_open
             ):
@@ -2981,8 +3233,8 @@ class GameScreen(BaseScreen):
 
     def _get_cached_bubble_surface(
         self, bubble_msg: str
-    ) -> tuple[pygame.Surface, pygame.Rect, int, int, int]:
-        """Build and cache the static full-opacity speech bubble surface for *bubble_msg*."""
+    ) -> tuple[pygame.Surface, pygame.Surface, pygame.Rect, int, int, int]:
+        """Build and cache both full-opacity and body-only speech bubble surfaces."""
         inner_w = max(1, self._tagline_rect.width - self._bubble_padding_x * 2)
         cache_key = (bubble_msg, inner_w, round(self._scale, 3))
         cached = self._bubble_render_cache.get(cache_key)
@@ -3012,7 +3264,7 @@ class GameScreen(BaseScreen):
         shadow_pad = max(3, round(4 * self._scale))
         canvas_w = tail_width + bubble_rect.width + shadow_pad * 2
         canvas_h = bubble_rect.height + shadow_pad * 2
-        canvas = pygame.Surface((canvas_w, canvas_h), pygame.SRCALPHA)
+        body_canvas = pygame.Surface((canvas_w, canvas_h), pygame.SRCALPHA)
 
         local_rect = pygame.Rect(
             shadow_pad + tail_width,
@@ -3033,13 +3285,14 @@ class GameScreen(BaseScreen):
         # Subtle soft drop shadow + seamless white rounded bubble & tail
         shadow_rect = local_rect.move(0, max(2, round(2 * self._scale)))
         pygame.draw.rect(
-            canvas, (14, 13, 12, 46), shadow_rect, border_radius=bubble_rad
+            body_canvas, (14, 13, 12, 46), shadow_rect, border_radius=bubble_rad
         )
-        pygame.draw.polygon(canvas, (*_BUBBLE, 255), tail_poly)
+        pygame.draw.polygon(body_canvas, (*_BUBBLE, 255), tail_poly)
         pygame.draw.rect(
-            canvas, (*_BUBBLE, 255), local_rect, border_radius=bubble_rad
+            body_canvas, (*_BUBBLE, 255), local_rect, border_radius=bubble_rad
         )
 
+        canvas = body_canvas.copy()
         text_block_h = len(bubble_lines) * line_h
         avail_h = max(1, local_rect.height - self._bubble_padding_y * 2)
         base_y = local_rect.top + self._bubble_padding_y + max(0, (avail_h - text_block_h) // 2)
@@ -3049,9 +3302,16 @@ class GameScreen(BaseScreen):
                 (local_rect.left + self._bubble_padding_x, base_y + idx * line_h),
             )
 
+        if pygame.display.get_surface() is not None:
+            try:
+                body_canvas = body_canvas.convert_alpha()
+                canvas = canvas.convert_alpha()
+            except pygame.error:
+                pass
+
         if len(self._bubble_render_cache) >= 48:
             self._bubble_render_cache.clear()
-        packed = (canvas, bubble_rect, local_tail_y, tail_width, shadow_pad)
+        packed = (canvas, body_canvas, bubble_rect, local_tail_y, tail_width, shadow_pad)
         self._bubble_render_cache[cache_key] = packed
         return packed
 
@@ -3071,7 +3331,7 @@ class GameScreen(BaseScreen):
         if appear_t <= 0.005 or dismiss_t >= 0.999:
             return
 
-        full_canvas, bubble_rect, local_tail_y, tail_width, shadow_pad = (
+        full_canvas, body_canvas, bubble_rect, local_tail_y, tail_width, shadow_pad = (
             self._get_cached_bubble_surface(bubble_msg)
         )
         canvas_w, canvas_h = full_canvas.get_size()
@@ -3083,7 +3343,14 @@ class GameScreen(BaseScreen):
             e = dismiss_t * dismiss_t * dismiss_t  # smooth cubic ease-in roll
             bubble_rad = max(10, round((RADIUS_BUBBLE + 2) * self._scale))
             roll_body_w = max(4, round(bubble_rect.width * (1.0 - e)))
-            roll_surf = pygame.Surface((tail_width + roll_body_w + shadow_pad * 2, canvas_h), pygame.SRCALPHA)
+            roll_w = tail_width + roll_body_w + shadow_pad * 2
+            if (
+                self._bubble_work_canvas is None
+                or self._bubble_work_canvas.get_size() != (canvas_w, canvas_h)
+            ):
+                self._bubble_work_canvas = pygame.Surface((canvas_w, canvas_h), pygame.SRCALPHA)
+            roll_surf = self._bubble_work_canvas.subsurface((0, 0, min(roll_w, canvas_w), canvas_h))
+            roll_surf.fill((0, 0, 0, 0))
             body_rect = pygame.Rect(
                 shadow_pad + tail_width, shadow_pad, roll_body_w, bubble_rect.height
             )
@@ -3101,7 +3368,13 @@ class GameScreen(BaseScreen):
             pygame.draw.polygon(roll_surf, (*_BUBBLE, 255), tail_poly)
 
             # Slide the bubble interior smoothly leftward inside the shrinking rounded pill mask
-            interior = pygame.Surface((roll_body_w, bubble_rect.height), pygame.SRCALPHA)
+            if (
+                self._bubble_text_canvas is None
+                or self._bubble_text_canvas.get_size() != (canvas_w, canvas_h)
+            ):
+                self._bubble_text_canvas = pygame.Surface((canvas_w, canvas_h), pygame.SRCALPHA)
+            interior = self._bubble_text_canvas.subsurface((0, 0, roll_body_w, bubble_rect.height))
+            interior.fill((0, 0, 0, 0))
             slide_dx = bubble_rect.width - roll_body_w
             src_body_x = shadow_pad + tail_width + slide_dx
             interior.blit(
@@ -3136,6 +3409,7 @@ class GameScreen(BaseScreen):
             roll_surf.set_alpha(alpha)
             tuck_x = round(min(tail_width + shadow_pad, self._avatar_size * 0.25) * e)
             self.screen.blit(roll_surf, (base_left - tuck_x, base_top))
+            roll_surf.set_alpha(255)
             return
 
         # ── Phase 2: VISIBLE — single cached blit (zero per-frame allocations) ──
@@ -3144,32 +3418,27 @@ class GameScreen(BaseScreen):
             return
 
         # ── Phase 1: APPEARING — spring emergence from tail tip + staggered text reveal ──
-        inner_w = max(1, self._tagline_rect.width - self._bubble_padding_x * 2)
-        bubble_lines = self._get_wrapped_lines(
-            bubble_msg,
-            self._font_setup_bubble,
-            THEME_BUBBLE_TEXT,
-            inner_w,
-        )
-        line_h = self._font_setup_bubble.get_linesize()
-        tail_half_h = max(SPACE_XS, round(SETUP_BUBBLE_TAIL_HALF_HEIGHT * self._scale))
-        bubble_rad = max(10, round((RADIUS_BUBBLE + 2) * self._scale))
+        if (
+            self._bubble_work_canvas is None
+            or self._bubble_work_canvas.get_size() != (canvas_w, canvas_h)
+        ):
+            self._bubble_work_canvas = pygame.Surface((canvas_w, canvas_h), pygame.SRCALPHA)
+        canvas = self._bubble_work_canvas
+        canvas.fill((0, 0, 0, 0))
+        canvas.blit(body_canvas, (0, 0))
 
-        canvas = pygame.Surface((canvas_w, canvas_h), pygame.SRCALPHA)
         local_rect = pygame.Rect(
             shadow_pad + tail_width, shadow_pad, bubble_rect.width, bubble_rect.height
         )
-        tail_poly = (
-            (local_rect.left + SETUP_BUBBLE_TAIL_INSET + 2, local_tail_y - tail_half_h),
-            (shadow_pad, local_tail_y),
-            (local_rect.left + SETUP_BUBBLE_TAIL_INSET + 2, local_tail_y + tail_half_h),
-        )
-        shadow_rect = local_rect.move(0, max(2, round(2 * self._scale)))
-        pygame.draw.rect(canvas, (14, 13, 12, 46), shadow_rect, border_radius=bubble_rad)
-        pygame.draw.polygon(canvas, (*_BUBBLE, 255), tail_poly)
-        pygame.draw.rect(canvas, (*_BUBBLE, 255), local_rect, border_radius=bubble_rad)
-
         if text_t > 0.01:
+            inner_w = max(1, self._tagline_rect.width - self._bubble_padding_x * 2)
+            bubble_lines = self._get_wrapped_lines(
+                bubble_msg,
+                self._font_setup_bubble,
+                THEME_BUBBLE_TEXT,
+                inner_w,
+            )
+            line_h = self._font_setup_bubble.get_linesize()
             text_ease = ease_progress(text_t, "ease_out_cubic")
             text_alpha = int(255 * text_ease)
             text_slide_y = round(BUBBLE_TEXT_SLIDE_PX * (1.0 - text_ease) * self._scale)
@@ -3181,7 +3450,13 @@ class GameScreen(BaseScreen):
                 + max(0, (avail_h - text_block_h) // 2)
                 + text_slide_y
             )
-            text_layer = pygame.Surface((canvas_w, canvas_h), pygame.SRCALPHA)
+            if (
+                self._bubble_text_canvas is None
+                or self._bubble_text_canvas.get_size() != (canvas_w, canvas_h)
+            ):
+                self._bubble_text_canvas = pygame.Surface((canvas_w, canvas_h), pygame.SRCALPHA)
+            text_layer = self._bubble_text_canvas
+            text_layer.fill((0, 0, 0, 0))
             clip_rect = local_rect.inflate(
                 -self._bubble_padding_x, -max(2, self._bubble_padding_y // 2)
             )
@@ -3194,6 +3469,7 @@ class GameScreen(BaseScreen):
             text_layer.set_clip(None)
             text_layer.set_alpha(text_alpha)
             canvas.blit(text_layer, (0, 0))
+            text_layer.set_alpha(255)
 
         pivot_x = bubble_rect.left - tail_width
         pivot_y = bubble_rect.top + (local_tail_y - shadow_pad)
@@ -3341,9 +3617,12 @@ class GameScreen(BaseScreen):
         if eased <= 0.01:
             return
 
-        # Render complete panel content onto a clean local surface for crisp animation & clipping
+        # Reuse a single cached panel canvas (zero per-frame surface allocations)
         w, h = panel.size
-        panel_surf = pygame.Surface((w, h), pygame.SRCALPHA)
+        if self._tc_dropdown_canvas is None or self._tc_dropdown_canvas.get_size() != (w, h):
+            self._tc_dropdown_canvas = pygame.Surface((w, h), pygame.SRCALPHA)
+        panel_surf = self._tc_dropdown_canvas
+        panel_surf.fill((0, 0, 0, 0))
         panel_surf.blit(self._tc_panel_card, (0, 0))
 
         ox, oy = panel.left, panel.top
@@ -3389,8 +3668,7 @@ class GameScreen(BaseScreen):
         shadow = self._tc_panel_shadow
         shadow_rect = shadow.get_rect(center=(panel.centerx, panel.centery + slide_y))
         if eased < 0.99:
-            shadow_copy = shadow.copy()
-            shadow_copy.set_alpha(int(255 * eased))
+            shadow.set_alpha(int(255 * eased))
             clip_shadow = pygame.Rect(
                 shadow_rect.left,
                 shadow_rect.top,
@@ -3399,8 +3677,9 @@ class GameScreen(BaseScreen):
             )
             prev_clip = self.screen.get_clip()
             self.screen.set_clip(clip_shadow)
-            self.screen.blit(shadow_copy, shadow_rect.topleft)
+            self.screen.blit(shadow, shadow_rect.topleft)
             self.screen.set_clip(prev_clip)
+            shadow.set_alpha(255)
 
             panel_surf.set_alpha(int(255 * min(1.0, eased * 1.15)))
             self.screen.blit(
@@ -3408,6 +3687,7 @@ class GameScreen(BaseScreen):
                 (panel.left, panel.top + slide_y),
                 area=pygame.Rect(0, 0, w, vis_h),
             )
+            panel_surf.set_alpha(255)
         else:
             self.screen.blit(shadow, shadow_rect.topleft)
             self.screen.blit(panel_surf, panel.topleft)
@@ -3606,19 +3886,10 @@ class GameScreen(BaseScreen):
         if size in cache:
             return cache[size]
 
-        icon_path = ASSETS_DIR / TC_STOPWATCH_ICON_FILE
-        if icon_path.is_file():
+        pre = cls._prepare_stopwatch_source()
+        if pre is not None:
             try:
-                loaded = pygame.image.load(str(icon_path))
-                raw = pygame.Surface(loaded.get_size(), pygame.SRCALPHA)
-                raw.blit(loaded, (0, 0))
-                if pygame.display.get_surface() is not None:
-                    raw = raw.convert_alpha()
-                cls._strip_white_stopwatch_background(raw)
-                # Trim empty transparent borders so the stopwatch fills its target size cleanly
-                bbox = raw.get_bounding_rect(min_alpha=12)
-                if bbox.width > 0 and bbox.height > 0:
-                    raw = raw.subsurface(bbox).copy()
+                raw = pre.convert_alpha() if pygame.display.get_surface() is not None else pre
                 # Preserve exact aspect ratio and downsample in crisp halving steps
                 rw, rh = raw.get_size()
                 scale = size / max(1, max(rw, rh))
@@ -3630,10 +3901,15 @@ class GameScreen(BaseScreen):
                         cur, (max(tw, cur.get_width() // 2), max(th, cur.get_height() // 2))
                     )
                 final = pygame.transform.smoothscale(cur, (tw, th))
+                if pygame.display.get_surface() is not None:
+                    try:
+                        final = final.convert_alpha()
+                    except pygame.error:
+                        pass
                 cache[size] = final
                 return final
             except Exception as exc:
-                logger.warning("Failed to load %s: %s", icon_path, exc)
+                logger.warning("Failed to scale %s: %s", TC_STOPWATCH_ICON_FILE, exc)
 
         fallback = cls._build_tc_clock_icon(size)
         cache[size] = fallback
@@ -3736,33 +4012,46 @@ class GameScreen(BaseScreen):
         )
         return shadow, card
 
-    @staticmethod
+    _tc_chevron_cache: dict[tuple[int, tuple[int, int, int], int], pygame.Surface] = {}
+
+    @classmethod
     def _draw_tc_chevron(
+        cls,
         surf: pygame.Surface,
         center: tuple[int, int],
         r: int,
         color: tuple[int, int, int],
         open_t: float,
     ) -> None:
-        """Draw a crisp antialiased chevron smoothly interpolating between closed (v) and open (^)."""
+        """Draw a cached antialiased chevron smoothly interpolating between closed (v) and open (^)."""
         eased = ease_progress(open_t, "ease_out_cubic")
         hi = max(24, r * 4)
-        tmp = pygame.Surface((hi, hi), pygame.SRCALPHA)
-        cx, cy = hi // 2, hi // 2
-        span = int(hi * 0.34)
-        # Smooth vertical flip from +half_h (down) to -half_h (up)
         half_h = int(hi * 0.17 * (1.0 - 2.0 * eased))
-        pts = (
-            (cx - span, cy - half_h),
-            (cx, cy + half_h),
-            (cx + span, cy - half_h),
-        )
-        stroke = max(4, hi // 7)
-        pygame.draw.lines(tmp, color, False, pts, stroke)
-        for px, py in pts:
-            pygame.draw.circle(tmp, color, (px, py), stroke // 2)
-        out_sz = max(14, r * 2 + 2)
-        scaled = pygame.transform.smoothscale(tmp, (out_sz, out_sz))
+        key = (r, color, half_h)
+        scaled = cls._tc_chevron_cache.get(key)
+        if scaled is None:
+            tmp = pygame.Surface((hi, hi), pygame.SRCALPHA)
+            cx, cy = hi // 2, hi // 2
+            span = int(hi * 0.34)
+            pts = (
+                (cx - span, cy - half_h),
+                (cx, cy + half_h),
+                (cx + span, cy - half_h),
+            )
+            stroke = max(4, hi // 7)
+            pygame.draw.lines(tmp, color, False, pts, stroke)
+            for px, py in pts:
+                pygame.draw.circle(tmp, color, (px, py), stroke // 2)
+            out_sz = max(14, r * 2 + 2)
+            scaled = pygame.transform.smoothscale(tmp, (out_sz, out_sz))
+            if pygame.display.get_surface() is not None:
+                try:
+                    scaled = scaled.convert_alpha()
+                except pygame.error:
+                    pass
+            if len(cls._tc_chevron_cache) >= 96:
+                cls._tc_chevron_cache.clear()
+            cls._tc_chevron_cache[key] = scaled
         surf.blit(scaled, scaled.get_rect(center=center))
 
     def _draw_started_panel(self) -> None:
@@ -4252,29 +4541,29 @@ class GameScreen(BaseScreen):
     # Modern Game Over Dialog — fonts, icons, responsive layout & draw
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _load_dialog_font(size: int, weight: str = "regular") -> pygame.font.Font:
+    @classmethod
+    def _load_dialog_font(cls, size: int, weight: str = "regular") -> pygame.font.Font:
         """Load crisp UI typography using true system font-weight files when available."""
         size = max(10, size)
-        if weight == "bold":
-            path = pygame.font.match_font("Segoe UI", bold=True)
-            if path:
-                return pygame.font.Font(path, size)
-            return pygame.font.SysFont("Segoe UI", size, bold=True)
-        if weight == "semibold":
-            path = pygame.font.match_font("Segoe UI Semibold")
-            if path:
-                return pygame.font.Font(path, size)
-            return pygame.font.SysFont("Segoe UI", size, bold=True)
-        # Regular weight: prefer true regular segoeui.ttf over light variants
-        reg_path = pygame.font.match_font("Segoe UI")
-        if reg_path and reg_path.lower().endswith("segoeuil.ttf"):
-            alt = Path(reg_path).with_name("segoeui.ttf")
-            if alt.is_file():
-                return pygame.font.Font(str(alt), size)
-        if reg_path:
-            return pygame.font.Font(reg_path, size)
-        return pygame.font.SysFont("Segoe UI", size)
+        if weight not in cls._dialog_font_path_cache:
+            resolved: str | None = None
+            if weight == "bold":
+                resolved = pygame.font.match_font("Segoe UI", bold=True)
+            elif weight == "semibold":
+                resolved = pygame.font.match_font("Segoe UI Semibold")
+            else:
+                reg_path = pygame.font.match_font("Segoe UI")
+                if reg_path and reg_path.lower().endswith("segoeuil.ttf"):
+                    alt = Path(reg_path).with_name("segoeui.ttf")
+                    if alt.is_file():
+                        reg_path = str(alt)
+                resolved = reg_path
+            cls._dialog_font_path_cache[weight] = resolved
+
+        font_path = cls._dialog_font_path_cache[weight]
+        if font_path:
+            return pygame.font.Font(font_path, size)
+        return pygame.font.SysFont(UI_FONT_FAMILY, size, bold=(weight != "regular"))
 
     @classmethod
     def _make_dialog_result_icon(cls, category: str, size: int) -> pygame.Surface:
@@ -4390,7 +4679,8 @@ class GameScreen(BaseScreen):
 
         path = ASSETS_DIR / DIALOG_ROBOT_ICON_FILE
         if path.is_file():
-            image = pygame.image.load(str(path)).convert_alpha()
+            raw = cls._get_raw_image(DIALOG_ROBOT_ICON_FILE)
+            image = raw.convert_alpha() if pygame.display.get_surface() is not None else raw.copy()
             w, h = image.get_size()
             corner_alpha = min(
                 image.get_at((0, 0))[3],
@@ -5094,17 +5384,28 @@ class GameScreen(BaseScreen):
             target, shadow_col, rect.move(0, lip_h), border_radius=rad
         )
 
-        # Smooth vertical gradient fill clipped cleanly to rounded corners
-        btn_surf = pygame.Surface(rect.size, pygame.SRCALPHA)
-        bh = max(1, rect.height)
-        for y in range(bh):
-            t = y / max(1, bh - 1)
-            pygame.draw.line(
-                btn_surf, _lerp_tc_rgb(top_col, bot_col, t), (0, y), (rect.width - 1, y)
-            )
-        mask = pygame.Surface(rect.size, pygame.SRCALPHA)
-        pygame.draw.rect(mask, (255, 255, 255, 255), (0, 0, *rect.size), border_radius=rad)
-        btn_surf.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+        # Cached smooth vertical gradient fill clipped cleanly to rounded corners
+        grad_key = (rect.width, rect.height, top_col, bot_col, rad)
+        btn_surf = self._resign_btn_grad_cache.get(grad_key)
+        if btn_surf is None:
+            btn_surf = pygame.Surface(rect.size, pygame.SRCALPHA)
+            bh = max(1, rect.height)
+            for y in range(bh):
+                t = y / max(1, bh - 1)
+                pygame.draw.line(
+                    btn_surf, _lerp_tc_rgb(top_col, bot_col, t), (0, y), (rect.width - 1, y)
+                )
+            mask = pygame.Surface(rect.size, pygame.SRCALPHA)
+            pygame.draw.rect(mask, (255, 255, 255, 255), (0, 0, *rect.size), border_radius=rad)
+            btn_surf.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+            if pygame.display.get_surface() is not None:
+                try:
+                    btn_surf = btn_surf.convert_alpha()
+                except pygame.error:
+                    pass
+            if len(self._resign_btn_grad_cache) >= 48:
+                self._resign_btn_grad_cache.clear()
+            self._resign_btn_grad_cache[grad_key] = btn_surf
         target.blit(btn_surf, rect.topleft)
 
         # Delicate top edge specular glint & crisp 1px outline
@@ -5124,7 +5425,13 @@ class GameScreen(BaseScreen):
     def _draw_resign_confirm_popover(self) -> None:
         """Draw the floating Chess.com-style 'Are you sure you want to resign?' popover."""
         r = self._resign_confirm_rect
-        raw_t = self._resign_confirm_anim if self._resign_confirm_anim > 0.01 else 1.0
+        raw_t = (
+            self._resign_confirm_anim
+            if (self._resign_confirm_anim > 0.01 or not self._show_resign_confirm)
+            else 1.0
+        )
+        if raw_t <= 0.01:
+            return
         eased = ease_progress(raw_t, "ease_out_cubic")
 
         # Render full popover onto its local canvas so entrance fade/scale is crisp
