@@ -200,6 +200,55 @@ _PROMO_TILE = (240, 240, 240)
 _PROMO_TILE_BORDER = (60, 60, 60)
 _PROMOTION_CHOICES: tuple[str, ...] = ("q", "r", "b", "n")
 
+# ── Chess.com / Lichess-style right-click board annotations ─────────
+# Chess.com-style palette. Each name maps to (square_fill_rgb, arrow_rgb).
+# The default (plain right-click) is a coral-red square with an amber-orange arrow.
+ANNOTATION_COLOR_RED: tuple[int, int, int] = (235, 97, 80)        # #EB6150 square (default)
+ANNOTATION_COLOR_ORANGE: tuple[int, int, int] = (255, 170, 0)     # #FFAA00 arrow (default)
+ANNOTATION_COLOR_GREEN: tuple[int, int, int] = (21, 120, 27)      # #15781B (Shift + RMB)
+ANNOTATION_COLOR_BLUE: tuple[int, int, int] = (52, 133, 216)      # #3485D8 (Ctrl + RMB)
+ANNOTATION_COLOR_YELLOW: tuple[int, int, int] = (227, 197, 66)    # #E3C542 (Alt + RMB)
+
+ANNOTATION_COLORS: dict[str, tuple[int, int, int]] = {
+    "red": ANNOTATION_COLOR_RED,
+    "green": ANNOTATION_COLOR_GREEN,
+    "blue": ANNOTATION_COLOR_BLUE,
+    "yellow": ANNOTATION_COLOR_YELLOW,
+}
+# Arrow body colour per annotation name (square tiles use ANNOTATION_COLORS).
+ANNOTATION_ARROW_COLORS: dict[str, tuple[int, int, int]] = {
+    "red": ANNOTATION_COLOR_ORANGE,
+    "green": ANNOTATION_COLOR_GREEN,
+    "blue": ANNOTATION_COLOR_BLUE,
+    "yellow": ANNOTATION_COLOR_YELLOW,
+}
+DEFAULT_ANNOTATION_COLOR: str = "red"
+
+# Geometry / opacity (ratios are relative to the square size)
+ANNOTATION_SQUARE_ALPHA: int = 200            # strong, flat square fill like Chess.com
+ANNOTATION_SQUARE_BORDER_ALPHA: int = 0       # no border: clean flat tile
+ANNOTATION_ARROW_BODY_ALPHA: int = 190        # ~78% opacity
+ANNOTATION_ARROW_HEAD_ALPHA: int = 215        # slightly stronger at the arrowhead
+ANNOTATION_ARROW_PREVIEW_SCALE: float = 0.78  # softer preview while dragging
+ANNOTATION_ARROW_SHAFT_RATIO: float = 0.15
+ANNOTATION_ARROW_HEAD_WIDTH_RATIO: float = 0.42
+ANNOTATION_ARROW_HEAD_LENGTH_RATIO: float = 0.36
+ANNOTATION_ARROW_START_OFFSET_RATIO: float = 0.0
+ANNOTATION_ARROW_TIP_INSET_RATIO: float = 0.06
+_ANNOTATION_TAIL_ARC_STEPS: int = 10
+
+
+def resolve_annotation_color(mods: int | None = None) -> str:
+    """Resolve annotation color name from keyboard modifiers (Shift/Ctrl/Alt)."""
+    active_mods = pygame.key.get_mods() if mods is None else int(mods)
+    if active_mods & pygame.KMOD_SHIFT:
+        return "green"
+    if active_mods & pygame.KMOD_CTRL:
+        return "blue"
+    if active_mods & pygame.KMOD_ALT:
+        return "yellow"
+    return DEFAULT_ANNOTATION_COLOR
+
 
 def premove_targets_from(
     board: chess.Board, square: int, player_color: chess.Color
@@ -301,6 +350,12 @@ class AnimatedBoard:
         self._piece_cache: dict[str, pygame.Surface] = {}
         self._piece_lift_mid_cache: dict[str, pygame.Surface] = {}
         self._piece_lift_peak_cache: dict[str, pygame.Surface] = {}
+        self._annot_sq_surfs: dict[str, pygame.Surface] = {}
+        self._annot_arrows_surf: pygame.Surface | None = None
+        self._annot_arrows_dirty: bool = True
+        self._annot_preview_cache: tuple[
+            tuple[int, int, str] | None, pygame.Surface | None, tuple[int, int]
+        ] = (None, None, (0, 0))
         self._fade_old_surf: pygame.Surface | None = None
         self._fade_new_surf: pygame.Surface | None = None
         self._rebuild_geometry(width, height, scale)
@@ -358,6 +413,13 @@ class AnimatedBoard:
         # Cosmetic captured-piece fade: (symbol, square, elapsed, cached_surface)
         self._capture_fade: tuple[str, int, float, pygame.Surface] | None = None
 
+        # ── right-click visual annotations (purely visual, never alters game) ─
+        self._square_annotations: dict[int, str] = {}
+        self._arrow_annotations: dict[tuple[int, int], str] = {}
+        self._annot_drag_start: int | None = None
+        self._annot_drag_current: int | None = None
+        self._annot_drag_color: str = DEFAULT_ANNOTATION_COLOR
+
     def _rebuild_geometry(self, width: int, height: int, scale: float) -> None:
         """Compute board layout and build cached board, piece, and overlay surfaces."""
         self._w = width
@@ -386,6 +448,9 @@ class AnimatedBoard:
         )
         self._update_highlight_surf()
         self._build_marker_surfaces()
+        self._annot_arrows_surf = None
+        self._annot_arrows_dirty = True
+        self._annot_preview_cache = (None, None, (0, 0))
         self._fade_old_surf = None
         self._fade_new_surf = None
 
@@ -624,6 +689,8 @@ class AnimatedBoard:
         if flipped != self._flipped:
             self._flipped = flipped
             self._board_surf = self._render_empty_board()
+            self._annot_arrows_dirty = True
+            self._annot_preview_cache = (None, None, (0, 0))
 
     def _file_rank_to_pixel(self, file: int, rank: int) -> tuple[int, int]:
         """Top-left pixel of (file, rank) on the board surface, honouring orientation."""
@@ -725,6 +792,131 @@ class AnimatedBoard:
     def is_reviewing(self) -> bool:
         """True when displaying a historical move-review board snapshot."""
         return self._review_board is not None
+
+    @property
+    def square_annotations(self) -> dict[int, str]:
+        """Shallow copy of highlighted squares mapping `square -> color_name`."""
+        return dict(self._square_annotations)
+
+    @property
+    def arrow_annotations(self) -> dict[tuple[int, int], str]:
+        """Shallow copy of drawn arrows mapping `(from_sq, to_sq) -> color_name`."""
+        return dict(self._arrow_annotations)
+
+    @property
+    def has_annotations(self) -> bool:
+        """True when at least one square highlight or arrow annotation is present."""
+        return bool(self._square_annotations or self._arrow_annotations)
+
+    @property
+    def is_annotating(self) -> bool:
+        """True while the right mouse button is held for an annotation gesture."""
+        return self._annot_drag_start is not None
+
+    @property
+    def annotation_preview(self) -> tuple[int, int, str] | None:
+        """Active drag preview `(from_sq, to_sq, color)` when dragging across squares."""
+        if (
+            self._annot_drag_start is not None
+            and self._annot_drag_current is not None
+            and self._annot_drag_current != self._annot_drag_start
+        ):
+            return (
+                self._annot_drag_start,
+                self._annot_drag_current,
+                self._annot_drag_color,
+            )
+        return None
+
+    def toggle_square_annotation(
+        self, square: int, color: str = DEFAULT_ANNOTATION_COLOR
+    ) -> bool:
+        """Toggle or recolor a right-click square highlight.
+
+        Returns True when the square is highlighted afterward, False if toggled off.
+        """
+        if not 0 <= square < 64:
+            return False
+        norm_color = color if color in ANNOTATION_COLORS else DEFAULT_ANNOTATION_COLOR
+        if self._square_annotations.get(square) == norm_color:
+            del self._square_annotations[square]
+            return False
+        self._square_annotations[square] = norm_color
+        return True
+
+    def toggle_arrow_annotation(
+        self, from_sq: int, to_sq: int, color: str = DEFAULT_ANNOTATION_COLOR
+    ) -> bool:
+        """Toggle or recolor a right-click arrow between two distinct squares.
+
+        Repeating the same arrow with the same color toggles it off; repeating it
+        with a different color updates its color. Returns True if present afterward.
+        """
+        if not (0 <= from_sq < 64 and 0 <= to_sq < 64) or from_sq == to_sq:
+            return False
+        norm_color = color if color in ANNOTATION_COLORS else DEFAULT_ANNOTATION_COLOR
+        key = (from_sq, to_sq)
+        self._annot_arrows_dirty = True
+        if self._arrow_annotations.get(key) == norm_color:
+            del self._arrow_annotations[key]
+            return False
+        self._arrow_annotations[key] = norm_color
+        return True
+
+    def begin_annotation_drag(
+        self, x: int, y: int, color: str | None = None
+    ) -> bool:
+        """Begin a right-click annotation gesture at board-surface `(x, y)`."""
+        square = self.pixel_to_square(x, y)
+        if square is None:
+            self.cancel_annotation_drag()
+            return False
+        resolved = color if color in ANNOTATION_COLORS else resolve_annotation_color()
+        self._annot_drag_start = square
+        self._annot_drag_current = square
+        self._annot_drag_color = resolved
+        self._annot_preview_cache = (None, None, (0, 0))
+        return True
+
+    def update_annotation_drag(self, x: int, y: int) -> None:
+        """Track cursor square during a right-click annotation drag."""
+        if self._annot_drag_start is None:
+            return
+        self._annot_drag_current = self.pixel_to_square(x, y)
+
+    def end_annotation_drag(self, x: int, y: int) -> str:
+        """Commit square highlight or arrow on right-button release.
+
+        Returns `"square"`, `"arrow"`, `"cancelled"` (released outside board), or `"none"`.
+        """
+        if self._annot_drag_start is None:
+            return "none"
+        start_sq = self._annot_drag_start
+        color = self._annot_drag_color
+        self.cancel_annotation_drag()
+        end_sq = self.pixel_to_square(x, y)
+        if end_sq is None:
+            return "cancelled"
+        if end_sq == start_sq:
+            self.toggle_square_annotation(start_sq, color)
+            return "square"
+        self.toggle_arrow_annotation(start_sq, end_sq, color)
+        return "arrow"
+
+    def cancel_annotation_drag(self) -> None:
+        """Abort an in-progress right-click drag without mutating committed annotations."""
+        self._annot_drag_start = None
+        self._annot_drag_current = None
+        self._annot_preview_cache = (None, None, (0, 0))
+
+    def clear_annotations(self) -> bool:
+        """Remove all square highlights, arrows, and active preview drag."""
+        had_any = self.has_annotations or self.is_annotating
+        self._square_annotations.clear()
+        self._arrow_annotations.clear()
+        self.cancel_annotation_drag()
+        self._annot_arrows_dirty = True
+        return had_any
 
     def set_review_position(
         self,
@@ -829,6 +1021,7 @@ class AnimatedBoard:
         self.clear_selection()
         self.clear_premove()
         self.cancel_drag()
+        self.clear_annotations()
         self._review_board = None
         self._review_last_move = None
         self._move_anim = None
@@ -1237,6 +1430,23 @@ class AnimatedBoard:
             width=max(3, int(sq * 0.05)),
         )
 
+        # Pre-render translucent square annotation tiles for all supported colors
+        self._annot_sq_surfs = {}
+        annot_border_w = max(2, int(sq * 0.045))
+        for color_name, rgb in ANNOTATION_COLORS.items():
+            tile = _convert_surface(
+                pygame.Surface((sq, sq), pygame.SRCALPHA), alpha=True
+            )
+            tile.fill((*rgb, ANNOTATION_SQUARE_ALPHA))
+            if ANNOTATION_SQUARE_BORDER_ALPHA > 0:
+                pygame.draw.rect(
+                    tile,
+                    (*rgb, ANNOTATION_SQUARE_BORDER_ALPHA),
+                    (0, 0, sq, sq),
+                    width=annot_border_w,
+                )
+            self._annot_sq_surfs[color_name] = tile
+
         # Subtle soft ground shadow cached once for lifted sliding pieces
         sh_w = max(16, int(sq * 0.66))
         sh_h = max(8, int(sq * 0.24))
@@ -1261,8 +1471,197 @@ class AnimatedBoard:
             glyph = self._get_piece_surface(symbol)
         surface.blit(glyph, glyph.get_rect(center=(round(center[0]), round(center[1]))))
 
+    def _render_single_arrow(
+        self,
+        from_sq: int,
+        to_sq: int,
+        color_name: str,
+        *,
+        is_preview: bool = False,
+    ) -> tuple[pygame.Surface, tuple[int, int]] | None:
+        """Rasterize one smooth anti-aliased arrow clipped strictly to the 8x8 board.
+
+        Returns `(surface, (board_local_x, board_local_y))` or None if degenerate.
+        Uses 2x supersampling on a tight bounding box so diagonal edges are crisp
+        and the rounded tail + shaft join the triangular arrowhead with zero seam.
+        """
+        if from_sq == to_sq:
+            return None
+        sq = self._sq
+        board_px = sq * 8
+        fx, fy = self._square_center(from_sq)
+        tx, ty = self._square_center(to_sq)
+        x0, y0 = fx - self._ox, fy - self._oy
+        x1, y1 = tx - self._ox, ty - self._oy
+
+        dist = math.hypot(x1 - x0, y1 - y0)
+        if dist < 1e-3:
+            return None
+
+        # Knight moves use a Chess.com-style L: long leg first, then the short leg.
+        d_file = abs(chess.square_file(to_sq) - chess.square_file(from_sq))
+        d_rank = abs(chess.square_rank(to_sq) - chess.square_rank(from_sq))
+        is_knight = sorted((d_file, d_rank)) == [1, 2]
+        path: list[tuple[float, float]] = [(x0, y0)]
+        if is_knight:
+            if abs(x1 - x0) > abs(y1 - y0):
+                path.append((x1, y0))
+            else:
+                path.append((x0, y1))
+        path.append((x1, y1))
+
+        shaft_r = sq * ANNOTATION_ARROW_SHAFT_RATIO * 0.5
+        head_half_w = sq * ANNOTATION_ARROW_HEAD_WIDTH_RATIO * 0.5
+        tip_inset = sq * ANNOTATION_ARROW_TIP_INSET_RATIO
+        start_off = sq * ANNOTATION_ARROW_START_OFFSET_RATIO
+
+        # Direction of the final leg decides the arrowhead orientation.
+        lx, ly = path[-1][0] - path[-2][0], path[-1][1] - path[-2][1]
+        last_len = math.hypot(lx, ly)
+        ux, uy = lx / last_len, ly / last_len
+        px, py = -uy, ux
+        head_len = min(sq * ANNOTATION_ARROW_HEAD_LENGTH_RATIO, last_len * 0.6)
+        ex, ey = path[-1][0] - ux * tip_inset, path[-1][1] - uy * tip_inset
+        nx, ny = ex - ux * head_len, ey - uy * head_len
+
+        # Optional small start offset along the first leg.
+        fx0, fy0 = path[1][0] - path[0][0], path[1][1] - path[0][1]
+        first_len = math.hypot(fx0, fy0)
+        if start_off > 0 and first_len > 1e-3:
+            path[0] = (
+                path[0][0] + fx0 / first_len * start_off,
+                path[0][1] + fy0 / first_len * start_off,
+            )
+
+        # Shaft = one flat-ended quad per leg (square mitre at the knight corner).
+        shaft_polys: list[list[tuple[float, float]]] = []
+        pts = path[:-1] + [(nx, ny)]
+        for i in range(len(pts) - 1):
+            ax, ay = pts[i]
+            bx, by = pts[i + 1]
+            sx_, sy_ = bx - ax, by - ay
+            seg = math.hypot(sx_, sy_)
+            if seg < 1e-3:
+                continue
+            sux, suy = sx_ / seg, sy_ / seg
+            spx, spy = -suy, sux
+            if i > 0:  # extend into the corner so the mitre is filled
+                ax -= sux * shaft_r
+                ay -= suy * shaft_r
+            if i < len(pts) - 2:
+                bx += sux * shaft_r
+                by += suy * shaft_r
+            shaft_polys.append(
+                [
+                    (ax + spx * shaft_r, ay + spy * shaft_r),
+                    (bx + spx * shaft_r, by + spy * shaft_r),
+                    (bx - spx * shaft_r, by - spy * shaft_r),
+                    (ax - spx * shaft_r, ay - spy * shaft_r),
+                ]
+            )
+        shaft_pts = [pt for poly in shaft_polys for pt in poly]
+
+        head_pts: list[tuple[float, float]] = [
+            (nx + px * head_half_w, ny + py * head_half_w),
+            (ex, ey),
+            (nx - px * head_half_w, ny - py * head_half_w),
+        ]
+
+        all_pts = shaft_pts + head_pts
+        pad = 3
+        min_x = max(0, int(math.floor(min(p[0] for p in all_pts))) - pad)
+        min_y = max(0, int(math.floor(min(p[1] for p in all_pts))) - pad)
+        max_x = min(board_px, int(math.ceil(max(p[0] for p in all_pts))) + pad)
+        max_y = min(board_px, int(math.ceil(max(p[1] for p in all_pts))) + pad)
+        bw = max_x - min_x
+        bh = max_y - min_y
+        if bw <= 0 or bh <= 0:
+            return None
+
+        rgb = ANNOTATION_ARROW_COLORS.get(color_name, ANNOTATION_COLOR_ORANGE)
+        alpha_scale = ANNOTATION_ARROW_PREVIEW_SCALE if is_preview else 1.0
+        body_alpha = max(1, min(255, int(round(ANNOTATION_ARROW_BODY_ALPHA * alpha_scale))))
+        head_alpha = max(1, min(255, int(round(ANNOTATION_ARROW_HEAD_ALPHA * alpha_scale))))
+
+        ss = 2  # 2x supersampling for clean anti-aliased edges
+        hi_surf = pygame.Surface((bw * ss, bh * ss), pygame.SRCALPHA)
+        hi_shafts = [
+            [((pt[0] - min_x) * ss, (pt[1] - min_y) * ss) for pt in poly]
+            for poly in shaft_polys
+        ]
+        hi_head = [((pt[0] - min_x) * ss, (pt[1] - min_y) * ss) for pt in head_pts]
+
+        for hi_shaft in hi_shafts:
+            pygame.draw.polygon(hi_surf, (*rgb, body_alpha), hi_shaft)
+        pygame.draw.polygon(hi_surf, (*rgb, head_alpha), hi_head)
+
+        arrow_surf = _convert_surface(
+            pygame.transform.smoothscale(hi_surf, (bw, bh)), alpha=True
+        )
+        return arrow_surf, (min_x, min_y)
+
+    def _draw_square_annotations(self, surface: pygame.Surface) -> None:
+        """Blit cached translucent square highlight overlays."""
+        if not self._square_annotations:
+            return
+        default_tile = self._annot_sq_surfs[DEFAULT_ANNOTATION_COLOR]
+        for sq, color_name in self._square_annotations.items():
+            tile = self._annot_sq_surfs.get(color_name, default_tile)
+            surface.blit(tile, self.square_to_pixel(sq))
+
+    def _draw_arrow_annotations(self, surface: pygame.Surface) -> None:
+        """Blit cached committed arrows plus any active drag-preview arrow."""
+        board_px = self._sq * 8
+        if self._arrow_annotations:
+            if (
+                self._annot_arrows_dirty
+                or self._annot_arrows_surf is None
+                or self._annot_arrows_surf.get_size() != (board_px, board_px)
+            ):
+                if (
+                    self._annot_arrows_surf is None
+                    or self._annot_arrows_surf.get_size() != (board_px, board_px)
+                ):
+                    self._annot_arrows_surf = _convert_surface(
+                        pygame.Surface((board_px, board_px), pygame.SRCALPHA), alpha=True
+                    )
+                else:
+                    self._annot_arrows_surf.fill((0, 0, 0, 0))
+                for (from_sq, to_sq), color_name in self._arrow_annotations.items():
+                    rendered = self._render_single_arrow(
+                        from_sq, to_sq, color_name, is_preview=False
+                    )
+                    if rendered is not None:
+                        arrow_surf, pos = rendered
+                        self._annot_arrows_surf.blit(arrow_surf, pos)
+                self._annot_arrows_dirty = False
+            assert self._annot_arrows_surf is not None
+            surface.blit(self._annot_arrows_surf, (self._ox, self._oy))
+        else:
+            self._annot_arrows_dirty = False
+
+        # Temporary drag-preview arrow (re-rendered only when hovered square changes)
+        preview = self.annotation_preview
+        if preview is not None:
+            cached_key, cached_surf, cached_pos = self._annot_preview_cache
+            if cached_key != preview:
+                rendered = self._render_single_arrow(
+                    preview[0], preview[1], preview[2], is_preview=True
+                )
+                if rendered is not None:
+                    cached_surf, cached_pos = rendered
+                    self._annot_preview_cache = (preview, cached_surf, cached_pos)
+                else:
+                    cached_surf = None
+                    self._annot_preview_cache = (preview, None, (0, 0))
+            if cached_surf is not None:
+                surface.blit(
+                    cached_surf,
+                    (self._ox + cached_pos[0], self._oy + cached_pos[1]),
+                )
+
     def _draw_interactive(self, surface: pygame.Surface) -> None:
-        """Render the attached game: highlights, pieces, markers, animation, overlay."""
+        """Render the attached game: highlights, annotations, pieces, markers, animation, overlay."""
         game = self._game
         assert game is not None
         surface.blit(self._board_surf, self.board_rect.topleft)
@@ -1278,6 +1677,7 @@ class AnimatedBoard:
                     self._hl_surf,
                     self.square_to_pixel(self._review_last_move.to_square),
                 )
+            self._draw_square_annotations(surface)
             if self._review_board.is_check():
                 king_sq = self._review_board.king(self._review_board.turn)
                 if king_sq is not None:
@@ -1288,6 +1688,7 @@ class AnimatedBoard:
                     self._blit_piece_centered(
                         surface, piece.symbol(), self._square_center(square)
                     )
+            self._draw_arrow_annotations(surface)
             return
 
         # Highlight matches active animating move so queued moves never flash prematurely
@@ -1295,6 +1696,8 @@ class AnimatedBoard:
         if active_hl is not None:
             surface.blit(self._hl_surf, self.square_to_pixel(active_hl.from_square))
             surface.blit(self._hl_surf, self.square_to_pixel(active_hl.to_square))
+
+        self._draw_square_annotations(surface)
 
         # Check highlight only when not showing an earlier pre-move board snapshot
         if self._move_anim is None:
@@ -1366,6 +1769,8 @@ class AnimatedBoard:
                 )
                 self._blit_piece_centered(surface, drag_piece.symbol(), (dx, dy))
 
+        self._draw_arrow_annotations(surface)
+
         if self._promotion is not None:
             self._draw_promotion_overlay(surface)
 
@@ -1415,24 +1820,65 @@ class AnimatedBoard:
         surface.blit(self._promo_dim_surf, (self._ox, self._oy))
         pawn = self._game.piece_at(self._promotion[0])
         white = pawn is None or pawn.color == chess.WHITE
-        radius = max(5, int(self._sq * 0.12))
         for choice, rect in self.promotion_rects():
             hovered = choice == self._promotion_hover
-            tile_bg = (224, 248, 238) if hovered else _PROMO_TILE
-            tile_border = (16, 185, 129) if hovered else _PROMO_TILE_BORDER
-            pygame.draw.rect(
-                surface, (18, 17, 15), rect.move(0, 2), border_radius=radius
-            )
-            pygame.draw.rect(surface, tile_bg, rect, border_radius=radius)
-            pygame.draw.rect(
-                surface,
-                tile_border,
-                rect,
-                width=3 if hovered else 2,
-                border_radius=radius,
-            )
+            tile, pad = self._promo_tile_surface(rect.width, rect.height, hovered)
+            surface.blit(tile, (rect.x - pad, rect.y - pad))
             symbol = choice.upper() if white else choice
             self._blit_piece_centered(surface, symbol, rect.center)
+
+    def _promo_tile_surface(
+        self, width: int, height: int, hovered: bool
+    ) -> tuple[pygame.Surface, int]:
+        """Anti-aliased rounded promotion tile with soft shadow, cached per size/state."""
+        cache = self.__dict__.setdefault("_promo_tile_cache", {})
+        key = (width, height, hovered)
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+        ss = 4
+        pad = max(6, int(self._sq * 0.12))
+        radius = max(8, int(self._sq * 0.2))
+        w, h = width + 2 * pad, height + 2 * pad
+        hi = pygame.Surface((w * ss, h * ss), pygame.SRCALPHA)
+
+        # Soft drop shadow (drawn small-then-blown-up to get a blur)
+        shadow = pygame.Surface((w * ss, h * ss), pygame.SRCALPHA)
+        pygame.draw.rect(
+            shadow,
+            (0, 0, 0, 120 if hovered else 90),
+            (pad * ss, (pad + max(2, pad // 3)) * ss, width * ss, height * ss),
+            border_radius=radius * ss,
+        )
+        blur_w, blur_h = max(1, w // 4), max(1, h // 4)
+        shadow = pygame.transform.smoothscale(
+            pygame.transform.smoothscale(shadow, (blur_w, blur_h)), (w * ss, h * ss)
+        )
+        hi.blit(shadow, (0, 0))
+
+        card = pygame.Rect(pad * ss, pad * ss, width * ss, height * ss)
+        if hovered:
+            top, bottom, border = (236, 253, 245), (209, 250, 229), (16, 185, 129)
+        else:
+            top, bottom, border = (250, 250, 248), (232, 232, 228), (206, 206, 200)
+        pygame.draw.rect(hi, border, card, border_radius=radius * ss)
+        bw = (3 if hovered else 1) * ss + ss // 2
+        inner = card.inflate(-2 * bw, -2 * bw)
+        grad = pygame.Surface(inner.size, pygame.SRCALPHA)
+        for row in range(inner.height):
+            f = row / max(1, inner.height - 1)
+            colour = tuple(int(top[i] + (bottom[i] - top[i]) * f) for i in range(3))
+            pygame.draw.line(grad, colour, (0, row), (inner.width, row))
+        mask = pygame.Surface(inner.size, pygame.SRCALPHA)
+        pygame.draw.rect(
+            mask, (255, 255, 255, 255), mask.get_rect(), border_radius=max(1, radius * ss - bw)
+        )
+        grad.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
+        hi.blit(grad, inner.topleft)
+
+        tile = _convert_surface(pygame.transform.smoothscale(hi, (w, h)), alpha=True)
+        cache[key] = (tile, pad)
+        return cache[key]
 
     # ------------------------------------------------------------------
     # Piece cache

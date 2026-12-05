@@ -39,7 +39,12 @@ from ui.animated_board import (
     get_bot_think_range,
 )
 from ui.button import Button
-from ui.hamburger_menu import ENDED_MATCH_ACTIONS, HamburgerMenu, MATCH_ACTIONS
+from ui.hamburger_menu import (
+    ENDED_MATCH_ACTIONS,
+    HamburgerMenu,
+    MATCH_ACTIONS,
+    SETUP_ACTIONS,
+)
 from ui.sound_manager import SoundManager
 from ui.speech_bubble import (
     BUBBLE_APPEAR_DURATION,
@@ -332,8 +337,8 @@ DIALOG_CLOSE_BG = (58, 55, 52)
 DIALOG_CLOSE_HOVER = (78, 74, 70)
 DIALOG_SECONDARY_BG = (60, 57, 54)
 DIALOG_SECONDARY_HOVER = (78, 74, 70)
-DIALOG_ROBOT_ACCENT = (245, 178, 42)     # golden-orange robot accent
-DIALOG_ROBOT_ICON_FILE = "chessiq-robot.png"
+DIALOG_ROBOT_ACCENT = (52, 211, 153)     # emerald accent matching new_bot portrait
+DIALOG_ROBOT_ICON_FILE = "new_bot.jpg"
 
 # ── Chess.com-inspired Resign Confirmation Popover constants ─────────
 RESIGN_CONFIRM_ANIM_DURATION = 0.16     # snappy 160ms fade + subtle float-up
@@ -881,7 +886,7 @@ class GameScreen(BaseScreen):
             self.width,
             self.height,
             self._scale,
-            actions=MATCH_ACTIONS,
+            actions=SETUP_ACTIONS,
             toggle_bottom_limit=profile_top - menu_bubble_gap,
         )
         avatar_top = max(
@@ -968,25 +973,6 @@ class GameScreen(BaseScreen):
         )
         self._bar_player_label = self._font_bar.render(
             PLAYER_USERNAME, True, THEME_TEXT
-        )
-
-        # ── board bars & top-right settings gear ──────────────────────
-        board_rect = self._board.board_rect
-        top_cy = max(self._bar_avatar_size // 2 + 4, board_rect.top // 2)
-        gear_size = max(28, int(36 * self._scale))
-        gear_rect = pygame.Rect(0, 0, gear_size, gear_size)
-        gear_rect.midright = (board_rect.right, top_cy)
-        self._btn_board_settings = Button(
-            gear_rect,
-            "",
-            self._font_label,
-            color=THEME_SURFACE,
-            hover_color=THEME_SURFACE_HOVER,
-            text_color=THEME_TEXT,
-            border_radius=max(6, int(RADIUS_SM * self._scale)),
-            border_color=THEME_BORDER,
-            border_width=1,
-            accent_color=THEME_GREEN,
         )
 
         # ── setup controls (Modern Dark-Emerald Time Control selector) ─
@@ -1632,10 +1618,7 @@ class GameScreen(BaseScreen):
             if self._menu.is_open and self._show_resign_confirm:
                 self._close_resign_confirm()
             if menu_was_open or self._menu.is_open:
-                continue
-
-            if self._btn_board_settings.handle_event(event):
-                self.next_screen = "settings"
+                self._board.cancel_annotation_drag()
                 continue
 
             if self._game_started:
@@ -1687,7 +1670,6 @@ class GameScreen(BaseScreen):
 
     def update(self, dt: float) -> None:
         self._menu.update(dt)
-        self._btn_board_settings.update(dt)
         if self._notice_timer > 0:
             self._notice_timer = max(0.0, self._notice_timer - dt)
 
@@ -1798,7 +1780,7 @@ class GameScreen(BaseScreen):
             self._refresh_result()
 
     def captures_escape(self) -> bool:
-        """Esc cancels open dropdowns, premoves, promotion selector, or endgame popup."""
+        """Esc cancels open dropdowns, premoves, promotion selector, annotations, or modals."""
         if not self._game_started:
             return self._time_dropdown_open
         return (
@@ -1808,10 +1790,13 @@ class GameScreen(BaseScreen):
             or self.is_reviewing
             or self._board.premove is not None
             or self._board.premove_selected is not None
+            or self._board.is_annotating
+            or self._board.has_annotations
         )
 
     def close(self) -> None:
-        """Stop voice audio, dismiss bubble, and stop the bot worker thread and engine."""
+        """Stop voice audio, dismiss bubble, clear annotations, and stop bot worker."""
+        self._board.clear_annotations()
         self._speech.dismiss_immediately()
         self._sound_manager.stop_voice()
         if self._bot_worker is not None:
@@ -1900,7 +1885,12 @@ class GameScreen(BaseScreen):
         self._notice_timer = _NOTICE_DURATION
 
     def _sync_move_state(self, auto_scroll: bool = False) -> None:
-        """Refresh opening banner, cached material diff, and move-list scroll bounds."""
+        """Refresh opening banner, cached material diff, and move-list scroll bounds.
+
+        Called after every played move, so right-click board annotations are
+        cleared here (Chess.com behaviour: arrows vanish once a move is made).
+        """
+        self._board.clear_annotations()
         if self._game is None:
             self._current_eco = ""
             self._current_opening = "Starting Position"
@@ -1926,6 +1916,7 @@ class GameScreen(BaseScreen):
 
     def _open_endgame_popup(self) -> None:
         """Open the Game Over dialog and start its smooth entrance animation."""
+        self._board.cancel_annotation_drag()
         self._show_endgame_popup = True
         self._popup_anim_elapsed = 0.0
 
@@ -2029,6 +2020,7 @@ class GameScreen(BaseScreen):
         if not self._is_game_active:
             return
         self._board.cancel_drag()
+        self._board.cancel_annotation_drag()
         self._show_resign_confirm = True
         self._resign_confirm_anim = 1.0 if self._reduced_motion else 0.0
 
@@ -2086,7 +2078,7 @@ class GameScreen(BaseScreen):
                     return
                 if (
                     event.type == pygame.MOUSEBUTTONDOWN
-                    and event.button == 1
+                    and event.button in (1, 3)
                     and self._popup_overlay_rect.collidepoint(event.pos)
                 ):
                     return
@@ -2133,6 +2125,9 @@ class GameScreen(BaseScreen):
                 if self._board.is_dragging:
                     self._board.cancel_drag()
                     return
+                if self._board.is_annotating:
+                    self._board.cancel_annotation_drag()
+                    return
                 if self._board.promotion_pending:
                     self._board.cancel_promotion()
                     return
@@ -2142,16 +2137,37 @@ class GameScreen(BaseScreen):
                 if self._board.premove is not None or self._board.premove_selected is not None:
                     self._board.clear_premove()
                     return
+                if self._board.has_annotations:
+                    self._board.clear_annotations()
+                    return
 
         if event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
-            self._board.cancel_drag()
+            if self._show_endgame_popup:
+                return
+            cancelled_active = False
+            if self._board.is_dragging or self._board._drag_origin is not None:
+                self._board.cancel_drag()
+                cancelled_active = True
             if self._board.promotion_pending:
                 self._board.cancel_promotion()
+                cancelled_active = True
             if self._board.premove is not None or self._board.premove_selected is not None:
                 self._board.clear_premove()
+                cancelled_active = True
+            if cancelled_active:
+                return
+            local = self._screen_to_board(event.pos)
+            if local is not None:
+                self._board.begin_annotation_drag(local[0], local[1])
             return
 
         if event.type == pygame.MOUSEMOTION:
+            if self._board.is_annotating:
+                local = self._screen_to_board(event.pos)
+                if local is not None:
+                    self._board.update_annotation_drag(local[0], local[1])
+                else:
+                    self._board.update_annotation_drag(-1, -1)
             if self._board.promotion_pending:
                 local = self._screen_to_board(event.pos)
                 if local is not None:
@@ -2162,6 +2178,15 @@ class GameScreen(BaseScreen):
                 local = self._screen_to_board(event.pos)
                 if local is not None:
                     self._board.update_drag(local[0], local[1])
+            return
+
+        if event.type == pygame.MOUSEBUTTONUP and event.button == 3:
+            if self._board.is_annotating:
+                local = self._screen_to_board(event.pos)
+                if local is not None:
+                    self._board.end_annotation_drag(local[0], local[1])
+                else:
+                    self._board.cancel_annotation_drag()
             return
 
         if event.type == pygame.MOUSEBUTTONUP and event.button == 1:
@@ -2183,6 +2208,9 @@ class GameScreen(BaseScreen):
 
         if not (event.type == pygame.MOUSEBUTTONDOWN and event.button == 1):
             return
+        if self._board.is_annotating:
+            self._board.cancel_annotation_drag()
+            return
         if self._show_endgame_popup:
             return
 
@@ -2196,6 +2224,7 @@ class GameScreen(BaseScreen):
                     self._board.clear_selection()
                 return
 
+            self._board.clear_annotations()
             move = self._board.handle_click(local[0], local[1], self._player_color)
             if move is not None:
                 self._apply_player_move(*move)
@@ -2213,6 +2242,7 @@ class GameScreen(BaseScreen):
                 else:
                     self._board.clear_premove()
                 return
+            self._board.clear_annotations()
             queued = self._board.handle_premove_click(
                 local[0], local[1], self._player_color
             )
@@ -2786,20 +2816,10 @@ class GameScreen(BaseScreen):
         if self._bot_thinking:
             self._draw_thinking_pill((cursor_x, top_cy))
 
-        # Top-right settings gear button aligned to board_rect.right
-        self._btn_board_settings.draw(self.screen)
-        self._draw_gear_icon(
-            self.screen,
-            self._btn_board_settings.base_rect.center,
-            max(7, int(9 * self._scale)),
-            _TEXT,
-        )
-
         if self._game_started and self._clock.is_timed:
-            bot_clock_right = self._btn_board_settings.base_rect.left - gap
             self._draw_clock_badge(
                 bot_color,
-                midright=(bot_clock_right, top_cy),
+                midright=(board_rect.right, top_cy),
             )
 
         # Bottom Player Bar
@@ -3499,8 +3519,8 @@ class GameScreen(BaseScreen):
 
     def _build_tc_heading_surface(self) -> pygame.Surface:
         """Build cached 'TIME CONTROL' heading using custom transparent stopwatch icon."""
-        # Crisp 28-34px icon size (transparent background, never inside a square box)
-        icon_sz = max(28, min(34, round(32 * max(0.85, self._scale))))
+        # Crisp icon sized to scale (transparent background, never inside a square box)
+        icon_sz = max(28, min(38, round(32 * max(0.9, self._scale))))
         icon_surf = self._load_tc_stopwatch_icon(icon_sz)
         tracking = max(1, round(1.5 * self._scale))
         text = "TIME CONTROL"
@@ -3509,17 +3529,72 @@ class GameScreen(BaseScreen):
         ]
         txt_w = sum(g.get_width() for g in glyphs) + tracking * max(0, len(glyphs) - 1)
         txt_h = max(g.get_height() for g in glyphs)
-        gap = max(7, round(9 * self._scale))
+        gap = max(8, round(10 * self._scale))
         total_w = icon_surf.get_width() + gap + txt_w
         total_h = max(icon_surf.get_height(), txt_h)
 
+        # Optically align text slightly below geometric center to balance the top stopwatch ring
+        text_cy = min(
+            total_h - txt_h // 2,
+            total_h // 2 + max(1, round(icon_surf.get_height() * 0.08)),
+        )
         surf = pygame.Surface((total_w, total_h), pygame.SRCALPHA)
         surf.blit(icon_surf, icon_surf.get_rect(midleft=(0, total_h // 2)))
         x = icon_surf.get_width() + gap
         for g in glyphs:
-            surf.blit(g, g.get_rect(midleft=(x, total_h // 2)))
+            surf.blit(g, g.get_rect(midleft=(x, text_cy)))
             x += g.get_width() + tracking
         return surf
+
+    @staticmethod
+    def _strip_white_stopwatch_background(surface: pygame.Surface) -> None:
+        """Remove opaque white backdrop (outer + ring hole) with smooth edge defringing."""
+        w, h = surface.get_size()
+        corners = (
+            surface.get_at((0, 0)),
+            surface.get_at((w - 1, 0)),
+            surface.get_at((0, h - 1)),
+            surface.get_at((w - 1, h - 1)),
+        )
+        # Only strip when the source has an opaque white background
+        if not all(c[3] >= 240 and min(c[0], c[1], c[2]) >= 245 for c in corners):
+            return
+
+        rgb = pygame.surfarray.array3d(surface).astype(np.float32)
+        src_alpha = pygame.surfarray.array_alpha(surface).astype(np.float32)
+        min_ch = np.min(rgb, axis=2)
+
+        # Pure white background (outer corners + inner top hanging ring)
+        white_bg = (min_ch >= 248.0) & (src_alpha >= 240.0)
+        if not np.any(white_bg):
+            return
+
+        # 2-pixel neighborhood around pure white captures only anti-aliased edge pixels
+        # (never touching interior cream clock face or metallic highlights).
+        padded = np.pad(white_bg, 2, mode="constant", constant_values=False)
+        near_white = np.zeros_like(white_bg)
+        for dx in range(-2, 3):
+            for dy in range(-2, 3):
+                near_white |= padded[2 + dx : 2 + dx + w, 2 + dy : 2 + dy + h]
+        edge_zone = near_white & (~white_bg) & (min_ch > 180.0)
+
+        new_alpha = src_alpha.copy()
+        new_alpha[white_bg] = 0.0
+
+        # Smoothly feather and defringe anti-aliased white-blended border pixels
+        if np.any(edge_zone):
+            edge_factor = np.clip((248.0 - min_ch[edge_zone]) / (248.0 - 180.0), 0.0, 1.0)
+            new_alpha[edge_zone] = np.minimum(new_alpha[edge_zone], edge_factor * 255.0)
+            safe_a = np.maximum(edge_factor, 0.15)[:, None]
+            unpremul = (rgb[edge_zone] - (1.0 - safe_a) * 255.0) / safe_a
+            rgb[edge_zone] = np.clip(unpremul, 0.0, 255.0)
+
+        px_rgb = pygame.surfarray.pixels3d(surface)
+        px_rgb[:, :, :] = rgb.astype(np.uint8)
+        del px_rgb
+        px_alpha = pygame.surfarray.pixels_alpha(surface)
+        px_alpha[:, :] = new_alpha.astype(np.uint8)
+        del px_alpha
 
     @classmethod
     def _load_tc_stopwatch_icon(cls, size: int) -> pygame.Surface:
@@ -3534,11 +3609,12 @@ class GameScreen(BaseScreen):
         icon_path = ASSETS_DIR / TC_STOPWATCH_ICON_FILE
         if icon_path.is_file():
             try:
-                raw = pygame.image.load(str(icon_path))
+                loaded = pygame.image.load(str(icon_path))
+                raw = pygame.Surface(loaded.get_size(), pygame.SRCALPHA)
+                raw.blit(loaded, (0, 0))
                 if pygame.display.get_surface() is not None:
                     raw = raw.convert_alpha()
-                else:
-                    raw = raw.copy()
+                cls._strip_white_stopwatch_background(raw)
                 # Trim empty transparent borders so the stopwatch fills its target size cleanly
                 bbox = raw.get_bounding_rect(min_alpha=12)
                 if bbox.width > 0 and bbox.height > 0:
@@ -3754,17 +3830,18 @@ class GameScreen(BaseScreen):
         else:
             footer_text = self._status_text()
             footer_color = _ACCENT if self._result_text else _MUTED
-        footer_surf = self._get_cached_text(
-            self._font_small,
-            self._ellipsize(footer_text, self._font_small, self._footer_rect.width),
-            footer_color,
-        )
-        self.screen.blit(
-            footer_surf,
-            footer_surf.get_rect(
-                midleft=(self._footer_rect.left, self._footer_rect.centery)
-            ),
-        )
+        if footer_text:
+            footer_surf = self._get_cached_text(
+                self._font_small,
+                self._ellipsize(footer_text, self._font_small, self._footer_rect.width),
+                footer_color,
+            )
+            self.screen.blit(
+                footer_surf,
+                footer_surf.get_rect(
+                    midleft=(self._footer_rect.left, self._footer_rect.centery)
+                ),
+            )
 
         # 4. Lower control button (Resign during match, New Game when over)
         if self._game is not None and self._game.is_game_over:
@@ -4306,7 +4383,7 @@ class GameScreen(BaseScreen):
 
     @classmethod
     def _make_bot_icon(cls, size: int, color: tuple[int, int, int]) -> pygame.Surface:
-        """Load and cache `assets/chessiq-robot.png` with transparent alpha and crisp downscaling."""
+        """Load and cache the 'New Bot' icon asset with crisp multi-stage downscaling."""
         cache_key = (f"dialog_bot_icon:{DIALOG_ROBOT_ICON_FILE}", (size, size))
         if cache_key in cls._asset_cache:
             return cls._asset_cache[cache_key]
@@ -4314,6 +4391,45 @@ class GameScreen(BaseScreen):
         path = ASSETS_DIR / DIALOG_ROBOT_ICON_FILE
         if path.is_file():
             image = pygame.image.load(str(path)).convert_alpha()
+            w, h = image.get_size()
+            corner_alpha = min(
+                image.get_at((0, 0))[3],
+                image.get_at((w - 1, 0))[3],
+                image.get_at((0, h - 1))[3],
+                image.get_at((w - 1, h - 1))[3],
+            )
+            if corner_alpha >= 240:
+                # Opaque portrait: tight upper-centered crop around head/shoulders +
+                # glowing '?', multi-stage downscale, and 4x-supersampled circular
+                # avatar badge with crisp emerald rim matching the dialog avatars.
+                side = min(w, h)
+                crop_side = max(1, round(side * 0.78))
+                crop_x = (w - crop_side) // 2
+                crop_y = min(h - crop_side, max(0, round((h - side) // 2 + side * 0.04)))
+                crop = pygame.Rect(crop_x, crop_y, crop_side, crop_side)
+                image = image.subsurface(crop).copy()
+
+                hi = max(96, size * 4)
+                cur = crop_side
+                while cur > hi * 2:
+                    cur //= 2
+                    image = pygame.transform.smoothscale(image, (cur, cur))
+                hi_img = pygame.transform.smoothscale(image, (hi, hi))
+
+                center = (hi // 2, hi // 2)
+                radius = hi // 2
+                mask = pygame.Surface((hi, hi), pygame.SRCALPHA)
+                pygame.draw.circle(mask, (255, 255, 255, 255), center, radius)
+                hi_img.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+
+                rim_w = max(3, round(hi * 0.055))
+                pygame.draw.circle(
+                    hi_img, (52, 211, 153, 220), center, radius - 1, width=rim_w
+                )
+                icon = pygame.transform.smoothscale(hi_img, (size, size))
+                cls._asset_cache[cache_key] = icon
+                return icon
+
             bounds = image.get_bounding_rect(min_alpha=8)
             if bounds.width > 0 and bounds.height > 0:
                 image = image.subsurface(bounds).copy()
@@ -4342,7 +4458,7 @@ class GameScreen(BaseScreen):
             cls._asset_cache[cache_key] = icon
             return icon
 
-        # Fallback vector icon if chessiq-robot.png is absent
+        # Fallback vector icon if asset is absent
         hi = max(24, size * 2)
         surf = pygame.Surface((hi, hi), pygame.SRCALPHA)
         cx = hi // 2
@@ -4531,7 +4647,7 @@ class GameScreen(BaseScreen):
         self._popup_replay_icon = self._load_action_icon(
             "restart.jpg", btn_icon_sz, (255, 255, 255)
         )
-        bot_icon_sz = max(22, min(28, round((DIALOG_BUTTON_ICON_BASE + 5) * d_scale)))
+        bot_icon_sz = max(28, min(btn_h - 8, round(btn_h * 0.80)))
         self._popup_bot_icon = self._make_bot_icon(bot_icon_sz, THEME_TEXT)
         self._popup_close_icon = self._make_close_icon(DIALOG_CLOSE_ICON_SIZE, THEME_TEXT)
         self._popup_shadow_surface = self._make_dialog_shadow(
@@ -5176,24 +5292,6 @@ class GameScreen(BaseScreen):
         )
 
     @staticmethod
-    def _draw_gear_icon(
-        surf: pygame.Surface,
-        center: tuple[int, int],
-        r: int,
-        color: tuple[int, int, int],
-    ) -> None:
-        cx, cy = center
-        pygame.draw.circle(surf, color, (cx, cy), max(3, int(r * 0.55)), width=2)
-        for angle_deg in range(0, 360, 45):
-            rad = math.radians(angle_deg)
-            p1 = (
-                cx + int(math.cos(rad) * (r * 0.55)),
-                cy + int(math.sin(rad) * (r * 0.55)),
-            )
-            p2 = (cx + int(math.cos(rad) * r), cy + int(math.sin(rad) * r))
-            pygame.draw.line(surf, color, p1, p2, 2)
-
-    @staticmethod
     def _draw_restart_icon(
         surf: pygame.Surface,
         center: tuple[int, int],
@@ -5253,17 +5351,8 @@ class GameScreen(BaseScreen):
         pygame.draw.lines(surf, color, False, (p_left, p_mid, p_right), 2)
 
     def _status_text(self) -> str:
-        if self.is_reviewing and self._game is not None:
-            total = len(self._game.move_history)
-            if self._review_ply is not None and self._review_ply < 0:
-                prefix = "Starting position"
-            else:
-                move_num = (self.viewed_ply // 2) + 1
-                side = "White" if (self.viewed_ply % 2 == 0) else "Black"
-                prefix = f"Reviewing move {move_num} ({side})"
-            if self._result_text:
-                return f"{prefix}  •  {self._result_text}"
-            return f"{prefix} ({self.viewed_ply + 1}/{total})  •  → live"
+        if self.is_reviewing:
+            return ""
         if self._result_text:
             return self._result_text
         if self._game is None:

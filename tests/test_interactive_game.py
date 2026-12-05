@@ -373,8 +373,6 @@ def test_board_backed_by_chess_game_and_bars_layout():
         board_rect = screen._board.board_rect
         assert board_rect.top >= screen._bar_avatar_size + 8
         assert resolution[1] - board_rect.bottom >= screen._bar_avatar_size + 8
-        assert screen._btn_board_settings.base_rect.right == board_rect.right
-        assert screen._btn_board_settings.base_rect.bottom <= board_rect.top
         assert screen._opening_rect.top > screen._tagline_rect.bottom
         assert screen._sidebar_thinking_top > screen._avatar_rect.bottom
         assert screen._opening_rect.top > screen._sidebar_thinking_bottom
@@ -397,17 +395,11 @@ def test_board_backed_by_chess_game_and_bars_layout():
             "_btn_share",
             "_btn_download",
             "_btn_sidebar_settings",
+            "_btn_board_settings",
             "_btn_restart_bar",
         ):
             assert not hasattr(screen, removed)
         screen.draw()
-
-        # Clicking top-right settings gear navigates to settings
-        gear = screen._btn_board_settings.base_rect
-        screen.handle_events(
-            [pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=gear.center)]
-        )
-        assert screen.next_screen == "settings"
         screen.close()
 
 
@@ -1209,11 +1201,23 @@ def test_hamburger_toggle_does_not_overlap_profile_bubble():
 
 
 def test_hamburger_menu_actions_after_game_over():
-    """Hamburger menu hides Resign/Offer Draw once game ends, showing only Resume/Restart/Quit."""
+    """Hamburger menu hides Resign/Offer Draw/Quit before start and hides Resign/Offer Draw once game ends."""
+    pygame.init()
+    setup_screen = GameScreen(pygame.display.set_mode((1280, 720)), _OPPONENT)
+    # Pre-match setup menu omits Resign, Offer Draw, and Quit
+    assert setup_screen._menu.actions == ("resume", "restart", "dashboard")
+    assert "resign" not in setup_screen._menu.actions
+    assert "offer_draw" not in setup_screen._menu.actions
+    assert "opponent_select" not in setup_screen._menu.actions
+    setup_screen.close()
+
     screen, _ = _game_screen("White")
-    # Active match includes Resign and Offer Draw
+    # Active match includes Resign, Offer Draw, and Exit (no duplicate Quit)
+    assert screen._menu.actions == ("resume", "resign", "offer_draw", "restart", "dashboard")
     assert "resign" in screen._menu.actions
     assert "offer_draw" in screen._menu.actions
+    assert "opponent_select" not in screen._menu.actions
+    assert "dashboard" in screen._menu.actions
 
     # End game by resignation -> only Resume, Restart, Quit remain
     screen._resign()
@@ -1299,6 +1303,7 @@ def test_move_review_arrow_keys_click_and_nav_bar():
     assert screen._game.fen == live_fen
     assert not screen._can_accept_input()
     assert screen.captures_escape() is True
+    assert screen._status_text() == ""
     screen.draw()
 
     # Step all the way back to starting position (-1) and clamp cleanly
@@ -1385,8 +1390,10 @@ def test_move_review_arrow_keys_click_and_nav_bar():
     screen.handle_events([pygame.event.Event(pygame.KEYDOWN, key=pygame.K_LEFT)])
     assert screen.is_reviewing is True
     assert screen.viewed_ply == 2
+    assert screen._status_text() == ""
     screen.handle_events([pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE)])
     assert screen.is_reviewing is False
+    assert screen._status_text() != ""
     screen.draw()
     screen.close()
 
@@ -2209,6 +2216,320 @@ def test_game_screen_blunder_reaction_roll_dismiss_and_cleanup():
     assert screen._speech.is_visible is False
 
 
+def test_board_annotations_arrows_squares_colors_and_toggling() -> None:
+    """Verify right-click square highlights, arrows, colors, toggling, flipping, and resizing."""
+    from ui.animated_board import (
+        ANNOTATION_COLORS,
+        resolve_annotation_color,
+    )
+
+    # Modifier-to-color mapping
+    assert resolve_annotation_color(0) == "red"
+    assert resolve_annotation_color(pygame.KMOD_SHIFT) == "green"
+    assert resolve_annotation_color(pygame.KMOD_CTRL) == "blue"
+    assert resolve_annotation_color(pygame.KMOD_ALT) == "yellow"
+    assert set(ANNOTATION_COLORS.keys()) == {"green", "red", "blue", "yellow"}
+
+    game = ChessGame()
+    board = AnimatedBoard(800, 720, 1.0)
+    board.attach_game(game, flipped=False)
+    surf = pygame.Surface((800, 720))
+
+    def sq_center(sq: int) -> tuple[int, int]:
+        cx, cy = board._square_center(sq)
+        return int(round(cx)), int(round(cy))
+
+    # 1. Right-click single square highlights it; multiple squares coexist
+    ex, ey = sq_center(chess.E4)
+    assert board.begin_annotation_drag(ex, ey, color="green") is True
+    assert board.is_annotating is True
+    assert board.annotation_preview is None  # same square = no arrow preview
+    assert board.end_annotation_drag(ex, ey) == "square"
+    assert board.square_annotations == {chess.E4: "green"}
+    assert board.has_annotations is True
+
+    dx, dy = sq_center(chess.D5)
+    assert board.begin_annotation_drag(dx, dy, color="red") is True
+    assert board.end_annotation_drag(dx, dy) == "square"
+    assert board.square_annotations == {chess.E4: "green", chess.D5: "red"}
+
+    # Repeating with a different color updates color; same color toggles off
+    assert board.begin_annotation_drag(ex, ey, color="blue") is True
+    assert board.end_annotation_drag(ex, ey) == "square"
+    assert board.square_annotations[chess.E4] == "blue"
+    assert board.begin_annotation_drag(ex, ey, color="blue") is True
+    assert board.end_annotation_drag(ex, ey) == "square"
+    assert chess.E4 not in board.square_annotations
+    assert board.square_annotations == {chess.D5: "red"}
+
+    # 2. Right-click drag creates preview arrow and commits arrow on release
+    e2x, e2y = sq_center(chess.E2)
+    e4x, e4y = sq_center(chess.E4)
+    assert board.begin_annotation_drag(e2x, e2y, color="green") is True
+    board.update_annotation_drag(e4x, e4y)
+    assert board.annotation_preview == (chess.E2, chess.E4, "green")
+    board.draw(surf)  # preview renders cleanly
+    assert board.end_annotation_drag(e4x, e4y) == "arrow"
+    assert board.arrow_annotations == {(chess.E2, chess.E4): "green"}
+    assert board.annotation_preview is None
+
+    # Multiple simultaneous arrows (knight jump + corner-to-corner + edge adjacent)
+    for src_sq, dst_sq, col in (
+        (chess.G1, chess.F3, "red"),
+        (chess.A1, chess.H8, "blue"),
+        (chess.H8, chess.G8, "yellow"),
+    ):
+        sx, sy = sq_center(src_sq)
+        tx, ty = sq_center(dst_sq)
+        assert board.begin_annotation_drag(sx, sy, color=col) is True
+        board.update_annotation_drag(tx, ty)
+        assert board.end_annotation_drag(tx, ty) == "arrow"
+    assert len(board.arrow_annotations) == 4
+    assert board.square_annotations == {chess.D5: "red"}  # existing annotations preserved
+
+    # Different color updates existing arrow; same color toggles it off
+    assert board.toggle_arrow_annotation(chess.E2, chess.E4, "yellow") is True
+    assert board.arrow_annotations[(chess.E2, chess.E4)] == "yellow"
+    assert board.toggle_arrow_annotation(chess.E2, chess.E4, "yellow") is False
+    assert (chess.E2, chess.E4) not in board.arrow_annotations
+    assert len(board.arrow_annotations) == 3
+
+    # Release outside board cancels cleanly without creating any annotation
+    assert board.begin_annotation_drag(e2x, e2y, color="green") is True
+    board.update_annotation_drag(-10, -10)
+    assert board.annotation_preview is None
+    assert board.end_annotation_drag(-10, -10) == "cancelled"
+    assert len(board.arrow_annotations) == 3
+    assert chess.E2 not in board.square_annotations
+
+    # Click outside grid returns False and does not start drag
+    assert board.begin_annotation_drag(0, 0, color="green") is False
+    assert board.is_annotating is False
+
+    # 3. Flipped orientation & window resizes preserve logical squares and render cleanly
+    board.draw(surf)
+    board.set_flipped(True)
+    assert board._annot_arrows_dirty is True
+    # Drawing e2 -> e4 when flipped still resolves to logical (E2, E4)
+    fe2x, fe2y = sq_center(chess.E2)
+    fe4x, fe4y = sq_center(chess.E4)
+    assert (fe2x, fe2y) != (e2x, e2y)  # screen coordinates truly flipped
+    assert board.begin_annotation_drag(fe2x, fe2y, color="green") is True
+    board.update_annotation_drag(fe4x, fe4y)
+    assert board.end_annotation_drag(fe4x, fe4y) == "arrow"
+    assert board.arrow_annotations[(chess.E2, chess.E4)] == "green"
+    board.draw(surf)
+
+    for w, h, sc in ((640, 480, 0.7), (1024, 768, 1.0), (1440, 900, 1.25)):
+        board.resize(w, h, sc)
+        s_tmp = pygame.Surface((w, h))
+        board.draw(s_tmp)
+        assert board._annot_arrows_dirty is False
+
+    # Game position was never altered by any annotation
+    assert game.board.fen() == chess.STARTING_FEN
+
+    # Clear all annotations
+    assert board.clear_annotations() is True
+    assert board.has_annotations is False
+    assert board.square_annotations == {}
+    assert board.arrow_annotations == {}
+
+
+def test_board_annotations_input_safety_esc_review_and_lifecycle() -> None:
+    """Verify full GameScreen right-click input safety, modifiers, ESC, review, and lifecycle."""
+    from unittest.mock import patch
+
+    screen, _ = _game_screen("White")
+
+    def sq_pos(sq: int) -> tuple[int, int]:
+        cx, cy = screen._board._square_center(sq)
+        return int(round(cx)) + screen._board_area.left, int(round(cy)) + screen._board_area.top
+
+    def rmb_click(sq: int, mods: int = 0) -> None:
+        pos = sq_pos(sq)
+        with patch("pygame.key.get_mods", return_value=mods):
+            screen.handle_events([pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=3, pos=pos)])
+            screen.handle_events([pygame.event.Event(pygame.MOUSEBUTTONUP, button=3, pos=pos)])
+
+    def rmb_drag(src_sq: int, dst_sq: int, mods: int = 0) -> None:
+        p1 = sq_pos(src_sq)
+        p2 = sq_pos(dst_sq)
+        with patch("pygame.key.get_mods", return_value=mods):
+            screen.handle_events([pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=3, pos=p1)])
+            screen.handle_events([pygame.event.Event(pygame.MOUSEMOTION, pos=p2, rel=(0, 0), buttons=(0, 0, 1))])
+            screen.handle_events([pygame.event.Event(pygame.MOUSEBUTTONUP, button=3, pos=p2)])
+
+    start_fen = screen._game.board.fen()
+
+    # Right-click arrow & square highlight with modifiers (green, red, blue, yellow)
+    rmb_drag(chess.E2, chess.E4, mods=0)
+    rmb_click(chess.F7, mods=pygame.KMOD_SHIFT)
+    rmb_drag(chess.G1, chess.F3, mods=pygame.KMOD_CTRL)
+    rmb_click(chess.D4, mods=pygame.KMOD_ALT)
+
+    assert screen._board.arrow_annotations == {
+        (chess.E2, chess.E4): "red",
+        (chess.G1, chess.F3): "blue",
+    }
+    assert screen._board.square_annotations == {
+        chess.F7: "green",
+        chess.D4: "yellow",
+    }
+    # Right-click never moves or selects pieces
+    assert screen._game.board.fen() == start_fen
+    assert screen._board.selected_square is None
+
+    # Right-clicking sidebar (clocks/buttons/panel) creates NO annotations
+    sidebar_pt = (screen._sidebar_rect.centerx, screen._sidebar_rect.centery)
+    screen.handle_events([pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=3, pos=sidebar_pt)])
+    screen.handle_events([pygame.event.Event(pygame.MOUSEBUTTONUP, button=3, pos=sidebar_pt)])
+    assert len(screen._board.square_annotations) == 2
+    assert len(screen._board.arrow_annotations) == 2
+
+    # Accidental left-click during active right-click drag does NOT select or move a piece
+    e2_pos = sq_pos(chess.E2)
+    e4_pos = sq_pos(chess.E4)
+    screen.handle_events([pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=3, pos=e2_pos)])
+    assert screen._board.is_annotating is True
+    screen.handle_events([pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=e2_pos)])
+    assert screen._board.selected_square is None
+    assert screen._board.is_annotating is False
+    assert screen._game.board.fen() == start_fen
+
+    # A left-click on the board selects pieces AND clears annotations (Chess.com style)
+    screen.handle_events([pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=e2_pos)])
+    screen.handle_events([pygame.event.Event(pygame.MOUSEBUTTONUP, button=1, pos=e2_pos)])
+    assert screen._board.selected_square == chess.E2
+    assert screen._board.has_annotations is False
+    # Re-annotate, then a played move clears them as well
+    rmb_click(chess.F7, mods=pygame.KMOD_SHIFT)
+    assert screen._board.has_annotations is True
+    screen._board.clear_selection()
+    screen.handle_events([pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=e2_pos)])
+    screen.handle_events([pygame.event.Event(pygame.MOUSEBUTTONUP, button=1, pos=e2_pos)])
+    screen._board.toggle_arrow_annotation(chess.G1, chess.F3, "blue")
+    screen.handle_events([pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=e4_pos)])
+    screen.handle_events([pygame.event.Event(pygame.MOUSEBUTTONUP, button=1, pos=e4_pos)])
+    _finish_animation(screen)
+    assert screen._game.san_moves == ["e4"]
+    assert screen._board.has_annotations is False
+    # Annotations drawn while waiting are wiped when a move lands (e.g. bot reply)
+    rmb_click(chess.C5, mods=0)
+    assert screen._board.has_annotations is True
+    screen._sync_move_state(auto_scroll=True)
+    assert screen._board.has_annotations is False
+
+    # Annotations work and draw cleanly during move review mode
+    screen.set_review_ply(-1, play_sound=False)
+    assert screen.is_reviewing is True
+    rmb_click(chess.C5, mods=0)
+    assert screen._board.square_annotations[chess.C5] == "red"
+    screen.draw()
+
+    # ESC priority: first exits review, next clears annotations, then stops capturing ESC
+    assert screen.captures_escape() is True
+    screen.handle_events([pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE)])
+    assert screen.is_reviewing is False
+    assert screen._board.has_annotations is True
+    assert screen.captures_escape() is True
+
+    screen.handle_events([pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE)])
+    assert screen._board.has_annotations is False
+    assert screen.captures_escape() is False
+
+    # Promotion safety: right-click while promotion overlay is open cancels promotion cleanly
+    screen._invalidate_pending_search()
+    promo_game = ChessGame(fen="4k3/P7/8/8/8/8/8/4K3 w - - 0 1")
+    screen._game = promo_game
+    screen._board.attach_game(promo_game, flipped=False)
+    a7_pos = sq_pos(chess.A7)
+    a8_pos = sq_pos(chess.A8)
+    screen.handle_events([pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=a7_pos)])
+    screen.handle_events([pygame.event.Event(pygame.MOUSEBUTTONUP, button=1, pos=a7_pos)])
+    screen.handle_events([pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=a8_pos)])
+    screen.handle_events([pygame.event.Event(pygame.MOUSEBUTTONUP, button=1, pos=a8_pos)])
+    assert screen._board.promotion_pending is True
+    rmb_click(chess.D4)
+    assert screen._board.promotion_pending is False
+    assert screen._board.has_annotations is False
+
+    # Game-over safety: popup blocks right-click; closing popup allows post-game annotations
+    screen._resign()
+    assert screen._show_endgame_popup is True
+    rmb_click(chess.E4)
+    assert screen._board.has_annotations is False
+    screen.handle_events([pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE)])
+    assert screen._show_endgame_popup is False
+    rmb_drag(chess.A7, chess.A8)
+    assert screen._board.arrow_annotations == {(chess.A7, chess.A8): "red"}
+
+    # Starting a new game clears annotations
+    screen._begin_new_game()
+    assert screen._board.has_annotations is False
+
+    # Exiting game screen clears annotations
+    rmb_click(chess.E4)
+    assert screen._board.has_annotations is True
+    screen.close()
+    assert screen._board.has_annotations is False
+
+
+def test_board_annotations_render_performance_and_visual_sanity() -> None:
+    """Verify annotations visibly render inside the board, stay clipped, and run well under 60 FPS budget."""
+    import time
+
+    game = ChessGame()
+    board = AnimatedBoard(850, 720, 1.0)
+    board.attach_game(game, flipped=False)
+
+    base_surf = pygame.Surface((850, 720))
+    base_surf.fill((38, 36, 33))
+    board.draw(base_surf)
+
+    # Add 4 square highlights + 6 varied arrows + active preview arrow
+    board.toggle_square_annotation(chess.E4, "green")
+    board.toggle_square_annotation(chess.D5, "red")
+    board.toggle_square_annotation(chess.C3, "blue")
+    board.toggle_square_annotation(chess.F6, "yellow")
+    for src, dst, col in (
+        (chess.E2, chess.E4, "green"),
+        (chess.G1, chess.F3, "red"),
+        (chess.F1, chess.C4, "blue"),
+        (chess.A1, chess.H8, "yellow"),
+        (chess.A1, chess.A2, "green"),
+        (chess.H8, chess.G8, "red"),
+    ):
+        board.toggle_arrow_annotation(src, dst, col)
+
+    cx1, cy1 = board._square_center(chess.D2)
+    cx2, cy2 = board._square_center(chess.D4)
+    board.begin_annotation_drag(int(cx1), int(cy1), color="blue")
+    board.update_annotation_drag(int(cx2), int(cy2))
+
+    annot_surf = pygame.Surface((850, 720))
+    annot_surf.fill((38, 36, 33))
+    board.draw(annot_surf)
+
+    # Pixels on highlighted square e4 and arrow path visibly differ from unannotated board
+    e4_px = board._square_center(chess.E4)
+    assert annot_surf.get_at((int(e4_px[0]), int(e4_px[1]))) != base_surf.get_at(
+        (int(e4_px[0]), int(e4_px[1]))
+    )
+    # Pixels strictly outside board_rect must remain untouched (no arrow bleed outside board)
+    outer_rect = board.board_rect
+    assert annot_surf.get_at((max(0, outer_rect.left - 4), outer_rect.centery)) == (38, 36, 33, 255)
+    assert annot_surf.get_at((min(849, outer_rect.right + 4), outer_rect.centery)) == (38, 36, 33, 255)
+
+    # Measure 120 steady-state frames (cached surfaces should avoid per-frame arrow rebuilds)
+    t0 = time.perf_counter()
+    for _ in range(120):
+        board.draw(annot_surf)
+        assert board._annot_arrows_dirty is False
+    avg_ms = (time.perf_counter() - t0) * 1000.0 / 120.0
+    assert avg_ms < 8.0, f"Board draw with annotations too slow: {avg_ms:.2f} ms/frame"
+
+
 if __name__ == "__main__":
     test_orientation_round_trip()
     test_orientation_corners_and_off_board()
@@ -2219,6 +2540,9 @@ if __name__ == "__main__":
     test_move_quality_and_blunder_classification()
     test_speech_bubble_state_machine_roll_left_audio_sync_and_limits()
     test_game_screen_blunder_reaction_roll_dismiss_and_cleanup()
+    test_board_annotations_arrows_squares_colors_and_toggling()
+    test_board_annotations_input_safety_esc_review_and_lifecycle()
+    test_board_annotations_render_performance_and_visual_sanity()
     test_animation_hides_destination_until_landed()
     test_animation_mathematics()
     test_animation_queue_captures_resize_and_flip()

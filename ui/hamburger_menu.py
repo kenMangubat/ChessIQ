@@ -23,13 +23,19 @@ _TOGGLE_SIZE = 50
 _MIN_TOGGLE_SIZE = 42
 _MIN_TOGGLE_TOP = 8
 
-# In-match menu: the default actions plus Resign / Offer Draw / Exit to dashboard.
+# Pre-match setup menu (before a game has started): hide Resign, Offer Draw, and Quit.
+SETUP_ACTIONS = (
+    ("Resume", "resume"),
+    ("Restart", "restart"),
+    ("Exit", "dashboard"),
+)
+
+# In-match menu: Resume, Resign, Offer Draw, Restart, and Exit to dashboard.
 MATCH_ACTIONS = (
     ("Resume", "resume"),
     ("Resign", "resign"),
     ("Offer Draw", "offer_draw"),
     ("Restart", "restart"),
-    ("Quit", "opponent_select"),
     ("Exit", "dashboard"),
 )
 
