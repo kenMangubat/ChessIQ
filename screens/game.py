@@ -2813,6 +2813,7 @@ class GameScreen(BaseScreen):
         if self.is_reviewing:
             self.exit_review()
         board_before = self._game.board.copy(stack=False)
+        prev_info = self._game.last_move
         info = self._game.make_move(from_sq, to_sq, promotion)
         if info is None:
             self._board.clear_selection()
@@ -2837,6 +2838,12 @@ class GameScreen(BaseScreen):
                 "board_before_fen": board_before.fen(),
                 "move_uci": info.move.uci(),
                 "mover_color": board_before.turn,
+                "is_recapture": bool(
+                    prev_info is not None
+                    and prev_info.is_capture
+                    and info.is_capture
+                    and prev_info.to_square == info.to_square
+                ),
             }
             self._pending_player_eval_result = None
         else:

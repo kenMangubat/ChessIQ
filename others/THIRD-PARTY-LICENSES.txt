@@ -1,0 +1,53 @@
+THIRD-PARTY LICENSES & ASSET PROVENANCE
+=======================================
+
+Chess Ken ("ChessIQ") bundles or relies on the following third-party software
+and assets. All rights belong to their respective authors.
+
+1. Stockfish Chess Engine (GPL-3.0)
+-----------------------------------
+- Component: engine/stockfish.exe (Stockfish 19, x86-64)
+- License: GNU General Public License v3.0 (GPL-3.0)
+- Official source code & license:
+  https://github.com/official-stockfish/Stockfish
+  https://www.gnu.org/licenses/gpl-3.0.en.html
+- Stockfish is invoked as an external UCI subprocess. Unmodified Stockfish
+  source code is available from the official Stockfish repository above.
+
+2. Python & Runtime Libraries
+-----------------------------
+- Python 3.14 runtime (PSF License 2.0): https://www.python.org/
+- pygame-ce (LGPL-2.1) & SDL2 / SDL2_image / SDL2_mixer / SDL2_ttf (zlib):
+  https://pyga.me/ | https://libsdl.org/
+- python-chess (GPL-3.0+):
+  https://github.com/niklasf/python-chess
+- NumPy (BSD 3-Clause):
+  https://numpy.org/
+
+3. Fonts
+--------
+- No proprietary font files are redistributed inside this package.
+- On Windows, the UI uses system-installed fonts ("Segoe UI", "Segoe UI Symbol",
+  "Consolas") provided by the operating system.
+
+4. Chess Piece SVGs, Icons & Opening Book Data
+----------------------------------------------
+- Board piece SVGs (assets/wK.svg .. assets/bP.svg): Classic Colin M.L. Burnett
+  chess piece vector artwork (CC BY-SA 3.0 / GFDL / GPL via Wikimedia Commons).
+- Application icon (assets/icons/chessken.ico, chessken_master.png), bot
+  portraits, and UI icons: ChessIQ project assets.
+- Opening ECO names (data/chess_openings.tsv): Derived from the Lichess
+  chess-openings database (CC0 1.0 Public Domain):
+  https://github.com/lichess-org/chess-openings
+
+5. Sound Effects & Background Music
+-----------------------------------
+- Background menu music (assets/sounds/bg_music.ogg): Procedurally synthesized
+  in-house via others/generate_music.py (NumPy DSP).
+- Chess board sound effects (assets/sounds/*.wav): Trimmed and normalized via
+  others/extract_sounds.py for ChessIQ gameplay cues.
+
+6. Bot Voice-Over Clips Provenance
+----------------------------------
+Copied from assets/sounds/voice/README.md at build time:
+

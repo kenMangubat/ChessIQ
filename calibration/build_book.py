@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import sys
 import time
 from typing import Any
 from urllib.parse import quote
@@ -835,7 +836,13 @@ def query_book_moves(
         ro_uri = f"file:{quote(db_path.resolve().as_posix(), safe='/:')}?mode=ro"
         conn = sqlite3.connect(ro_uri, uri=True)
     except sqlite3.OperationalError:
-        conn = sqlite3.connect(db_path)
+        if getattr(sys, "frozen", False):
+            ro_imm_uri = (
+                f"file:{quote(db_path.resolve().as_posix(), safe='/:')}?mode=ro&immutable=1"
+            )
+            conn = sqlite3.connect(ro_imm_uri, uri=True)
+        else:
+            conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
 

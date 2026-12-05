@@ -1,0 +1,3 @@
+# Build-time only dependencies for packaging ChessKen into a Windows executable.
+# Never install these at runtime or merge into others/requirements.txt.
+pyinstaller==6.22.3

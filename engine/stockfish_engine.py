@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import atexit
 from collections.abc import Iterable
+import ctypes
+from ctypes import wintypes
 from pathlib import Path
 import subprocess
 import sys
@@ -29,6 +31,102 @@ class EngineNotFoundError(FileNotFoundError):
 
 _ACTIVE_ENGINES: weakref.WeakSet[StockfishEngine] = weakref.WeakSet()
 _ACTIVE_ENGINES_LOCK = threading.Lock()
+_WIN_JOB_HANDLE: int | None = None
+_WIN_JOB_LOCK = threading.Lock()
+
+
+def _bind_child_to_kill_on_close_job(pid: int | None) -> None:
+    """On Windows, attach child Stockfish PID to a KILL_ON_JOB_CLOSE Job Object.
+
+    Guarantees the Windows kernel terminates Stockfish immediately if the parent
+    process exits, crashes, or is force-killed (no orphan stockfish.exe).
+    No-op on non-Windows platforms.
+    """
+    global _WIN_JOB_HANDLE
+    if sys.platform != "win32" or not pid or pid <= 0:
+        return
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        with _WIN_JOB_LOCK:
+            if _WIN_JOB_HANDLE is None:
+                class _IO_COUNTERS(ctypes.Structure):
+                    _fields_ = [
+                        ("ReadOperationCount", ctypes.c_uint64),
+                        ("WriteOperationCount", ctypes.c_uint64),
+                        ("OtherOperationCount", ctypes.c_uint64),
+                        ("ReadTransferCount", ctypes.c_uint64),
+                        ("WriteTransferCount", ctypes.c_uint64),
+                        ("OtherTransferCount", ctypes.c_uint64),
+                    ]
+
+                class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+                    _fields_ = [
+                        ("PerProcessUserTimeLimit", ctypes.c_int64),
+                        ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD),
+                        ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t),
+                        ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t),
+                        ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD),
+                    ]
+
+                class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+                    _fields_ = [
+                        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                        ("IoInfo", _IO_COUNTERS),
+                        ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t),
+                    ]
+
+                kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+                kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+                kernel32.SetInformationJobObject.argtypes = [
+                    wintypes.HANDLE,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    wintypes.DWORD,
+                ]
+                kernel32.SetInformationJobObject.restype = wintypes.BOOL
+                kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+                kernel32.CloseHandle.restype = wintypes.BOOL
+
+                job = kernel32.CreateJobObjectW(None, None)
+                if not job:
+                    return
+                info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+                # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (0x2000)
+                info.BasicLimitInformation.LimitFlags = 0x2000
+                # JobObjectExtendedLimitInformation = 9
+                ok = kernel32.SetInformationJobObject(
+                    job, 9, ctypes.byref(info), ctypes.sizeof(info)
+                )
+                if not ok:
+                    kernel32.CloseHandle(job)
+                    return
+                _WIN_JOB_HANDLE = int(job)
+
+            job_handle = _WIN_JOB_HANDLE
+
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        # PROCESS_SET_QUOTA (0x0100) | PROCESS_TERMINATE (0x0001)
+        hproc = kernel32.OpenProcess(0x0101, False, int(pid))
+        if hproc:
+            try:
+                kernel32.AssignProcessToJobObject(wintypes.HANDLE(job_handle), hproc)
+            finally:
+                kernel32.CloseHandle(hproc)
+    except Exception:
+        pass
 
 
 def _cleanup_active_engines() -> None:
@@ -125,6 +223,11 @@ class StockfishEngine:
                     raise RuntimeError(
                         f"Failed to start Stockfish process at {binary_path}: {exc}"
                     ) from exc
+
+                transport = getattr(self._engine, "transport", None)
+                get_pid = getattr(transport, "get_pid", None)
+                if callable(get_pid):
+                    _bind_child_to_kill_on_close_job(get_pid())
 
                 self._engine_name = self._engine.id.get("name", "Stockfish")
                 elo_opt = self._engine.options.get("UCI_Elo")

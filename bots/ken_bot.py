@@ -57,15 +57,27 @@ logger = logging.getLogger(__name__)
 _MAX_PROVENANCE_LOG_FILES = 30
 _MAX_PROVENANCE_LOG_BYTES = 2 * 1024 * 1024  # 2 MB per session file
 
-# ── Human move-quality & blunder evaluation thresholds (centipawns) ──
-BLUNDER_CP_LOSS: int = 200              # >= 200 cp loss (or newly allowed mate) = Blunder
-MISTAKE_CP_LOSS: int = 115              # 115..199 cp loss = Mistake
-DUBIOUS_CP_LOSS: int = 55               # 55..114 cp loss = Dubious / Inaccuracy
+# ── Human move-quality & blunder evaluation thresholds ───────────────
+BLUNDER_CP_LOSS: int = 200              # >= 200 cp loss (with real win-prob drop) or newly allowed mate = Blunder
+MISTAKE_CP_LOSS: int = 115              # >= 115 cp loss (with real win-prob drop) = Mistake
+DUBIOUS_CP_LOSS: int = 65               # >= 65 cp loss (with real win-prob drop) = Dubious / Inaccuracy
+# Win-probability drop thresholds (Lichess logistic scale, 0.0..1.0) so winning +4.5->+2.5 or
+# already-lost -5.5->-7.5 moves are never falsely called blunders/mistakes.
+BLUNDER_WIN_PROB_DROP: float = 0.18     # >= 18% expected-score drop = Blunder
+MISTAKE_WIN_PROB_DROP: float = 0.115    # >= 11.5% expected-score drop = Mistake
+DUBIOUS_WIN_PROB_DROP: float = 0.065    # >= 6.5% expected-score drop = Dubious
 GREAT_ONLY_MOVE_GAP_CP: int = 160       # Best move beats 2nd-best by >= 160 cp = Great
+GREAT_MAX_BEFORE_ABS_CP: int = 400      # Don't praise routine wins when already crushing (+/-4 pawns)
 BRILLIANT_GAP_CP: int = 150             # Sacrificial best move beating 2nd-best by >= 150 cp = Brilliant
+BRILLIANT_MAX_BEFORE_CP: int = 450      # Don't praise sacrifices when already up a rook (+4.5 pawns)
 BEST_MOVE_TOLERANCE_CP: int = 15        # Within 15 cp of engine top-1 counts as best
 DECIDED_EVAL_CP: int = 800              # Skip positions already completely decided in same direction
-PLAYER_EVAL_TIME_LIMIT: float = 0.12    # Fast full-strength Stockfish analysis per position (s)
+PLAYER_EVAL_DEPTH: int = 12             # Consistent full-strength judge depth (fast & low-variance)
+PLAYER_EVAL_CONFIRM_DEPTH: int = 14     # Slightly deeper re-check for borderline verdicts
+PLAYER_EVAL_TIME_LIMIT: float = 0.14    # Time cap for primary judge eval (s)
+PLAYER_EVAL_CONFIRM_TIME_LIMIT: float = 0.18  # Bounded confirmation cap so eval finishes before bot replies (s)
+JUDGE_BORDERLINE_MARGIN_CP: int = 25    # Re-check when cp loss sits near a tier boundary
+JUDGE_BORDERLINE_MARGIN_WP: float = 0.02  # Re-check when win-prob drop sits within 2% of a tier boundary
 PLAYER_EVAL_CACHE_MAX: int = 256        # Bounded EPD evaluation cache inside BotWorker
 
 
@@ -910,6 +922,12 @@ class PlayerMoveEvaluation:
     board_before_fen: str = ""
 
 
+def eval_to_win_probability(cp: int) -> float:
+    """Convert mover-POV centipawns to expected win probability in [0.0, 1.0] (Lichess logistic)."""
+    clamped = max(-2000, min(2000, int(cp)))
+    return 1.0 / (1.0 + math.exp(-0.00368208 * clamped))
+
+
 def classify_blunder(
     eval_before_cp: int,
     eval_after_cp: int,
@@ -929,7 +947,9 @@ def classify_blunder(
     - Throws away a forced mate for the mover into a non-winning eval (< 200 cp) -> True.
     - Skips positions already decided (``|eval| >= DECIDED_EVAL_CP`` in the same
       direction both before and after) unless a new forced mate against was allowed.
-    - Loses ``>= BLUNDER_CP_LOSS`` (200 cp) versus best play -> True.
+    - Loses both ``>= BLUNDER_CP_LOSS`` (200 cp) AND ``>= BLUNDER_WIN_PROB_DROP`` (18%)
+      so consolidating a winning game (+4.5 -> +2.5) or drifting when already lost
+      (-5.5 -> -7.5) is not falsely called a blunder.
     """
     sign = -1 if (scores_from_white and mover_color == chess.BLACK) else 1
     before_cp = int(eval_before_cp) * sign
@@ -955,7 +975,20 @@ def classify_blunder(
     if m_before is not None and m_before > 0 and m_after is None and after_cp < 200:
         return True
 
-    return (before_cp - after_cp) >= BLUNDER_CP_LOSS
+    cp_loss = before_cp - after_cp
+    if cp_loss < BLUNDER_CP_LOSS:
+        return False
+    wp_drop = eval_to_win_probability(before_cp) - eval_to_win_probability(after_cp)
+    return wp_drop >= BLUNDER_WIN_PROB_DROP
+
+
+def is_obvious_free_capture(board_before: chess.Board, move: chess.Move) -> bool:
+    """Return True when *move* simply captures an undefended non-pawn enemy piece."""
+    captured = board_before.piece_at(move.to_square)
+    if captured is None or captured.piece_type == chess.PAWN:
+        return False
+    opp_color = not board_before.turn
+    return not board_before.is_attacked_by(opp_color, move.to_square)
 
 
 def is_tactical_sacrifice(board_before: chess.Board, move: chess.Move) -> bool:
@@ -1024,6 +1057,10 @@ def classify_player_move(
     is_sacrifice: bool = False,
     ply: int = 10,
     legal_move_count: int = 10,
+    is_recapture: bool = False,
+    in_check: bool = False,
+    is_free_capture: bool = False,
+    is_best_move: bool = True,
 ) -> str | None:
     """Classify a human move into one of the bot reaction event categories or ``None``.
 
@@ -1056,27 +1093,75 @@ def classify_player_move(
         return None
 
     cp_loss = max(0, before_cp - after_cp)
-    if cp_loss >= MISTAKE_CP_LOSS:
+    wp_drop = max(0.0, eval_to_win_probability(before_cp) - eval_to_win_probability(after_cp))
+    if cp_loss >= MISTAKE_CP_LOSS and wp_drop >= MISTAKE_WIN_PROB_DROP:
         return "PLAYER_MISTAKE"
-    if cp_loss >= DUBIOUS_CP_LOSS:
+    if cp_loss >= DUBIOUS_CP_LOSS and wp_drop >= DUBIOUS_WIN_PROB_DROP:
         return "PLAYER_DUBIOUS"
 
-    # Positive accolades require non-forced, post-opening tactical accuracy
-    if legal_move_count < 3 or cp_loss > BEST_MOVE_TOLERANCE_CP or after_cp < -50:
+    # Positive accolades require non-forced, post-opening tactical accuracy.
+    # Forced replies (recapturing, escaping check) or taking an undefended free piece
+    # are never praised as Great/Brilliant.
+    if (
+        legal_move_count < 3
+        or cp_loss > BEST_MOVE_TOLERANCE_CP
+        or after_cp < -50
+        or is_recapture
+        or in_check
+        or is_free_capture
+        or not is_best_move
+    ):
         return None
 
     best_gap = (before_cp - sec_cp) if sec_cp is not None else 0
 
-    if ply >= 8 and is_sacrifice and before_cp < 650:
+    if ply >= 8 and is_sacrifice and before_cp < BRILLIANT_MAX_BEFORE_CP:
         if best_gap >= BRILLIANT_GAP_CP or (
             m_after is not None and m_after >= 2 and (sec_cp is None or sec_cp < 300)
         ):
             return "PLAYER_BRILLIANT"
 
-    if ply >= 6 and abs(before_cp) < 700 and sec_cp is not None and best_gap >= GREAT_ONLY_MOVE_GAP_CP:
+    if (
+        ply >= 6
+        and abs(before_cp) < GREAT_MAX_BEFORE_ABS_CP
+        and sec_cp is not None
+        and best_gap >= GREAT_ONLY_MOVE_GAP_CP
+    ):
         return "PLAYER_GREAT"
 
     return None
+
+
+def is_borderline_judgment(
+    event: str | None,
+    cp_loss: int,
+    *,
+    wp_drop: float | None = None,
+) -> bool:
+    """True when a negative/neutral verdict sits within the noise margin of a tier boundary."""
+    if event in ("PLAYER_GREAT", "PLAYER_BRILLIANT"):
+        return False
+    cp = int(cp_loss)
+    if wp_drop is None:
+        return any(
+            abs(cp - threshold) < JUDGE_BORDERLINE_MARGIN_CP
+            for threshold in (DUBIOUS_CP_LOSS, MISTAKE_CP_LOSS, BLUNDER_CP_LOSS)
+        )
+    wp = float(wp_drop)
+    for cp_t, wp_t in (
+        (DUBIOUS_CP_LOSS, DUBIOUS_WIN_PROB_DROP),
+        (MISTAKE_CP_LOSS, MISTAKE_WIN_PROB_DROP),
+        (BLUNDER_CP_LOSS, BLUNDER_WIN_PROB_DROP),
+    ):
+        near_cp_gate = abs(cp - cp_t) < JUDGE_BORDERLINE_MARGIN_CP and wp >= (
+            wp_t - JUDGE_BORDERLINE_MARGIN_WP
+        )
+        near_wp_gate = abs(wp - wp_t) < JUDGE_BORDERLINE_MARGIN_WP and cp >= (
+            cp_t - JUDGE_BORDERLINE_MARGIN_CP
+        )
+        if near_cp_gate or near_wp_gate:
+            return True
+    return False
 
 
 class BotWorker:
@@ -1180,11 +1265,17 @@ class BotWorker:
         self._eval_cache[epd] = pos_eval
 
     def _evaluate_full_strength(
-        self, board: chess.Board, *, multipv: int = 2
+        self,
+        board: chess.Board,
+        *,
+        multipv: int = 2,
+        use_cache: bool = True,
+        time_limit: float | None = None,
+        depth: int | None = PLAYER_EVAL_DEPTH,
     ) -> PositionEval | None:
         """Run or retrieve cached full-strength Stockfish eval (uci_elo=None) on worker thread."""
         epd = board.epd()
-        cached = self._eval_cache.get(epd)
+        cached = self._eval_cache.get(epd) if use_cache else None
         if cached is not None and (multipv == 1 or cached.second_best_cp is not None):
             return cached
         if board.is_game_over():
@@ -1199,7 +1290,8 @@ class BotWorker:
             cands = self.bot.engine.analyse_candidates(
                 board,
                 multipv=multipv,
-                time_limit=PLAYER_EVAL_TIME_LIMIT,
+                time_limit=PLAYER_EVAL_TIME_LIMIT if time_limit is None else time_limit,
+                depth=depth,
                 uci_elo=None,  # Full uncapped strength independent of bot Elo
             )
         except Exception:
@@ -1262,30 +1354,73 @@ class BotWorker:
         if eval_after_opp is None or self._stop_event.is_set():
             return
 
-        # Convert opponent-to-move score after human's move into human mover's POV
-        after_mover_cp = -eval_after_opp.best_cp
-        if board_after.is_checkmate():
-            # Human delivered checkmate!
-            after_mover_mate: int | None = 1
-        elif eval_after_opp.best_mate is not None:
-            after_mover_mate = -int(eval_after_opp.best_mate)
-        else:
-            after_mover_mate = None
-
         sac = is_tactical_sacrifice(board_before, move)
-        event = classify_player_move(
-            eval_before.best_cp,
-            after_mover_cp,
-            mate_before=eval_before.best_mate,
-            mate_after=after_mover_mate,
-            second_best_cp=eval_before.second_best_cp,
-            mover_color=board_before.turn,
-            scores_from_white=False,
-            is_sacrifice=sac,
-            ply=int(ctx.get("move_ply", 0)),
-            legal_move_count=legal_count,
-        )
-        cp_loss = max(0, eval_before.best_cp - after_mover_cp)
+        free_cap = is_obvious_free_capture(board_before, move)
+        ply = int(ctx.get("move_ply", 0))
+        is_recapture = bool(ctx.get("is_recapture", False))
+        in_check = board_before.is_check()
+        played_uci = move.uci()
+
+        def _judge(ev_before: PositionEval, ev_after: PositionEval) -> tuple[str | None, int, float]:
+            # Convert opponent-to-move score after human's move into human mover's POV
+            after_mover_cp = -ev_after.best_cp
+            if board_after.is_checkmate():
+                # Human delivered checkmate!
+                after_mover_mate: int | None = 1
+            elif ev_after.best_mate is not None:
+                after_mover_mate = -int(ev_after.best_mate)
+            else:
+                after_mover_mate = None
+            is_best = (ev_before.best_uci is None) or (ev_before.best_uci == played_uci)
+            judged = classify_player_move(
+                ev_before.best_cp,
+                after_mover_cp,
+                mate_before=ev_before.best_mate,
+                mate_after=after_mover_mate,
+                second_best_cp=ev_before.second_best_cp,
+                mover_color=board_before.turn,
+                scores_from_white=False,
+                is_sacrifice=sac,
+                ply=ply,
+                legal_move_count=legal_count,
+                is_recapture=is_recapture,
+                in_check=in_check,
+                is_free_capture=free_cap,
+                is_best_move=is_best,
+            )
+            cp_l = max(0, ev_before.best_cp - after_mover_cp)
+            wp_d = max(
+                0.0,
+                eval_to_win_probability(ev_before.best_cp)
+                - eval_to_win_probability(after_mover_cp),
+            )
+            return judged, cp_l, wp_d
+
+        event, cp_loss, wp_drop = _judge(eval_before, eval_after_opp)
+
+        # Bounded deeper re-check when a verdict sits right on a tier boundary
+        # (kept fast so it still finishes well before the bot's reply move).
+        if is_borderline_judgment(event, cp_loss, wp_drop=wp_drop):
+            confirm_before = self._evaluate_full_strength(
+                board_before,
+                multipv=2,
+                use_cache=False,
+                time_limit=PLAYER_EVAL_CONFIRM_TIME_LIMIT,
+                depth=PLAYER_EVAL_CONFIRM_DEPTH,
+            )
+            if confirm_before is None or self._stop_event.is_set():
+                return
+            confirm_after = self._evaluate_full_strength(
+                board_after,
+                multipv=1,
+                use_cache=False,
+                time_limit=PLAYER_EVAL_CONFIRM_TIME_LIMIT,
+                depth=PLAYER_EVAL_CONFIRM_DEPTH,
+            )
+            if confirm_after is None or self._stop_event.is_set():
+                return
+            event, cp_loss, wp_drop = _judge(confirm_before, confirm_after)
+
         self._eval_result_queue.put(
             PlayerMoveEvaluation(
                 generation=int(ctx["generation"]),
@@ -1331,7 +1466,8 @@ class BotWorker:
                     time.sleep(delay)
                 move = self.bot.choose_move(board)
                 elapsed = time.perf_counter() - t_start
-                self._cache_bot_candidates(board)
+                # Do NOT cache the bot's shallow multi-PV (8-13 PV, missing mate) search into
+                # _eval_cache — it would corrupt human-move judging with depth-5/6 asymmetry.
                 self._result_queue.put((move, None, self.bot.last_move_source, elapsed))
             except Exception as exc:
                 self._result_queue.put((None, exc, "error", 0.0))

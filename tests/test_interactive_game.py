@@ -3124,6 +3124,124 @@ def test_voice_over_trigger_accuracy_and_endgame_lines():
     screen.close()
 
 
+def test_judge_ignores_forced_recaptures_and_confirms_borderline_verdicts():
+    """Great/Brilliant never praise forced replies; borderline verdicts get a longer re-check."""
+    from unittest.mock import MagicMock
+
+    from bots.ken_bot import (
+        JUDGE_BORDERLINE_MARGIN_CP,
+        PLAYER_EVAL_CONFIRM_DEPTH,
+        PLAYER_EVAL_CONFIRM_TIME_LIMIT,
+        BotWorker,
+        PositionEval,
+        is_borderline_judgment,
+        is_obvious_free_capture,
+    )
+
+    # 1. Only-move find is Great, but forced replies, free captures, non-best, or crushing +650 are not
+    base = dict(second_best_cp=-300, ply=10, legal_move_count=20)
+    assert classify_player_move(0, 0, **base) == "PLAYER_GREAT"
+    assert classify_player_move(0, 0, is_recapture=True, **base) is None
+    assert classify_player_move(0, 0, in_check=True, **base) is None
+    assert classify_player_move(0, 0, is_free_capture=True, **base) is None
+    assert classify_player_move(0, 0, is_best_move=False, **base) is None
+    assert classify_player_move(650, 650, second_best_cp=300, ply=14, legal_move_count=20) is None
+    assert classify_player_move(
+        650, 650, second_best_cp=300, ply=14, legal_move_count=20, is_sacrifice=True
+    ) is None
+    # Real mistakes are still judged even on a recapture
+    assert classify_player_move(0, -150, is_recapture=True, **base) == "PLAYER_MISTAKE"
+
+    # 1b. Win-probability gating: consolidating a won game (+4.5->+2.5) or drifting while lost (-5.5->-7.8)
+    # is NOT a blunder; tiny 55cp drift in equality is NOT dubious
+    assert classify_blunder(450, 250) is False
+    assert classify_blunder(-550, -780) is False
+    assert classify_player_move(0, -55) is None
+    # Free undefended queen capture helper
+    free_q_board = chess.Board("4k3/8/8/3q4/8/8/8/3QK3 w - - 0 1")
+    assert is_obvious_free_capture(free_q_board, chess.Move.from_uci("d1d5")) is True
+    defended_q_board = chess.Board("3rk3/8/8/3q4/8/8/8/3QK3 w - - 0 1")
+    assert is_obvious_free_capture(defended_q_board, chess.Move.from_uci("d1d5")) is False
+
+    # 2. Borderline detection around the 65 / 115 / 200 cp tiers
+    assert is_borderline_judgment("PLAYER_DUBIOUS", 70) is True
+    assert is_borderline_judgment(None, 50) is True
+    assert is_borderline_judgment("PLAYER_BLUNDER", 215) is True
+    assert is_borderline_judgment("PLAYER_MISTAKE", 190, wp_drop=0.25) is True
+    assert is_borderline_judgment(None, 200, wp_drop=0.04) is False
+    assert is_borderline_judgment(None, 5) is False
+    assert is_borderline_judgment("PLAYER_BLUNDER", 900) is False
+    assert is_borderline_judgment("PLAYER_GREAT", 0) is False
+    assert JUDGE_BORDERLINE_MARGIN_CP > 0
+
+    # 3. Worker re-checks a borderline verdict with a bounded deeper uncached search
+    worker = BotWorker(MagicMock())
+    try:
+        board_before = chess.Board()
+        board_after = board_before.copy()
+        board_after.push_uci("g1f3")
+        ctx = {
+            "generation": 0,
+            "move_ply": 1,
+            "player_move_number": 1,
+            "board_before_fen": board_before.fen(),
+            "move_uci": "g1f3",
+        }
+        calls: list[tuple[bool, float | None, int, int | None]] = []
+
+        def scripted(board, *, multipv=2, use_cache=True, time_limit=None, depth=None):
+            calls.append((use_cache, time_limit, multipv, depth))
+            confirming = not use_cache
+            if board.fen() == board_before.fen():
+                return PositionEval(50, -100, None, "e2e4")
+            # Fast search says after_mover_cp=-25 (75cp loss, 6.9% dW -> borderline Dubious);
+            # confirmation says after_mover_cp=+20 (30cp loss -> None)
+            return PositionEval(25 if not confirming else -20, None, None, None)
+
+        worker._evaluate_full_strength = scripted  # type: ignore[method-assign]
+        worker._evaluate_player_move_context(board_after, ctx)
+        res = worker.poll_player_eval()
+        assert res is not None and res.event is None
+        assert res.cp_loss == 50 - 20 and res.move_uci == "g1f3"
+        confirms = [c for c in calls if c[0] is False]
+        assert len(confirms) == 2
+        assert all(c[1] == PLAYER_EVAL_CONFIRM_TIME_LIMIT and c[3] == PLAYER_EVAL_CONFIRM_DEPTH for c in confirms)
+
+        # A clear blunder needs no re-check
+        calls.clear()
+
+        def clear_blunder(board, *, multipv=2, use_cache=True, time_limit=None, depth=None):
+            calls.append((use_cache, time_limit, multipv, depth))
+            if board.fen() == board_before.fen():
+                return PositionEval(50, -100, None, "e2e4")
+            return PositionEval(900, None, None, None)
+
+        worker._evaluate_full_strength = clear_blunder  # type: ignore[method-assign]
+        worker._evaluate_player_move_context(board_after, ctx)
+        res2 = worker.poll_player_eval()
+        assert res2 is not None and res2.event == "PLAYER_BLUNDER"
+        assert all(c[0] is True for c in calls)
+    finally:
+        worker.stop(wait=True)
+
+    # 4. GameScreen tags a human recapture so it is never praised as Great
+    screen, _worker = _game_screen("White")
+    game = ChessGame("4k3/8/8/3q4/8/3P4/8/3RK3 b - - 0 1")
+    screen._game = game
+    screen._board.attach_game(game, flipped=False)
+    assert game.make_uci("d5d3") is not None  # opponent captures on d3
+    assert screen._apply_player_move(chess.D1, chess.D3, None) is True  # human recaptures
+    assert screen._pending_player_eval_ctx is not None
+    assert screen._pending_player_eval_ctx["is_recapture"] is True
+
+    game2 = ChessGame("4k3/8/8/3q4/8/8/8/3QK3 w - - 0 1")
+    screen._game = game2
+    screen._board.attach_game(game2, flipped=False)
+    assert screen._apply_player_move(chess.D1, chess.D5, None) is True  # fresh capture
+    assert screen._pending_player_eval_ctx["is_recapture"] is False
+    screen.close()
+
+
 if __name__ == "__main__":
     test_orientation_round_trip()
     test_orientation_corners_and_off_board()
@@ -3166,6 +3284,7 @@ if __name__ == "__main__":
     test_chess_game_cached_status_stays_accurate()
     test_deferred_setup_greeting_and_smooth_transitions()
     test_voice_over_trigger_accuracy_and_endgame_lines()
+    test_judge_ignores_forced_recaptures_and_confirms_borderline_verdicts()
     test_hamburger_toggle_does_not_overlap_profile_bubble()
     test_hamburger_menu_actions_after_game_over()
     test_move_review_arrow_keys_click_and_nav_bar()

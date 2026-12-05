@@ -43,6 +43,8 @@ def get_writable_data_dir(source_data_dir: Path | None = None) -> Path:
 
 
 IS_FROZEN: bool = bool(getattr(sys, "frozen", False))
+# Single source of truth for application version (used by --selfcheck, build script, and exe metadata)
+APP_VERSION: str = "0.1.0-test"
 BASE_DIR = resolve_base_dir()
 APP_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else BASE_DIR
 ASSETS_DIR = BASE_DIR / "assets"

@@ -19,6 +19,7 @@ import time
 import pygame
 
 from others.config import (
+    APP_VERSION,
     ASSETS_DIR,
     BASE_DIR,
     BG_MUSIC_PATH,
@@ -125,15 +126,34 @@ def _run_startup_self_check() -> list[str]:
     Returns a list of user-facing warning messages for missing critical files.
     """
     if not logging.getLogger().handlers:
-        logging.basicConfig(
-            level=logging.INFO,
-            format="[%(levelname)s] %(name)s: %(message)s",
-        )
+        if IS_FROZEN:
+            handlers: list[logging.Handler] = []
+            try:
+                log_dir = get_user_data_dir()
+                log_dir.mkdir(parents=True, exist_ok=True)
+                handlers.append(
+                    logging.FileHandler(
+                        log_dir / "chessken.log", mode="a", encoding="utf-8"
+                    )
+                )
+            except OSError:
+                handlers.append(logging.NullHandler())
+            logging.basicConfig(
+                level=logging.INFO,
+                format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+                handlers=handlers,
+            )
+        else:
+            logging.basicConfig(
+                level=logging.INFO,
+                format="[%(levelname)s] %(name)s: %(message)s",
+            )
 
     is_ce = bool(getattr(pygame, "IS_CE", False))
     pkg_label = "pygame-ce" if is_ce else "pygame"
     logger.info(
-        "Runtime: Python %s | %s %s (SDL %s)",
+        "Runtime: Chess Ken %s | Python %s | %s %s (SDL %s)",
+        APP_VERSION,
         platform.python_version(),
         pkg_label,
         pygame.version.ver,
@@ -270,13 +290,17 @@ def run_selfcheck(*, write_log: bool = True, log_dir: Path | None = None) -> int
 
     def emit(line: str) -> None:
         lines.append(line)
-        print(line)
+        if sys.stdout is not None:
+            print(line)
 
     stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
     emit("=== ChessIQ Self-Check ===")
+    emit(f"Version:      {APP_VERSION}")
     emit(f"Timestamp:    {stamp}")
     emit(f"OS / Arch:    {platform.platform()} | {sys.platform} | {platform.machine()}")
     emit(f"Mode:         {'frozen' if IS_FROZEN else 'source'}")
+    if IS_FROZEN:
+        emit(f"Executable:   {sys.executable}")
     emit(f"BASE_DIR:     {BASE_DIR}")
     emit(f"ENGINE_DIR:   {ENGINE_DIR}")
     emit(f"Logs Dir:     {PROVENANCE_LOG_DIR}")
@@ -438,9 +462,11 @@ def run_selfcheck(*, write_log: bool = True, log_dir: Path | None = None) -> int
             target_dir.mkdir(parents=True, exist_ok=True)
             log_path = target_dir / "selfcheck.log"
             log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            print(f"Log written:  {log_path}")
+            if sys.stdout is not None:
+                print(f"Log written:  {log_path}")
         except OSError as exc:
-            print(f"Log warning:  could not write selfcheck.log to {target_dir}: {exc}")
+            if sys.stdout is not None:
+                print(f"Log warning:  could not write selfcheck.log to {target_dir}: {exc}")
 
     return 0 if not critical_failures else 1
 
@@ -849,5 +875,14 @@ class App:
 if __name__ == "__main__":
     if "--selfcheck" in sys.argv[1:]:
         raise SystemExit(run_selfcheck())
-    App().run()
+    if IS_FROZEN:
+        try:
+            App().run()
+        except SystemExit:
+            raise
+        except Exception:
+            logger.exception("Unhandled fatal error in Chess Ken %s", APP_VERSION)
+            raise SystemExit(1)
+    else:
+        App().run()
   
