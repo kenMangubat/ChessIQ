@@ -254,22 +254,38 @@ def _lerp_tc_rgb(
     )
 
 
-# ── Modern Chess.com-inspired Move Review palette (warm charcoal + emerald) ──
-REV_PANEL_BG = (36, 35, 33)             # #242321 move panel base
-REV_ROW_ALT = (46, 44, 42)              # #2E2C2A subtle alternating row
-REV_ROW_HOVER = (56, 54, 51)            # #383633 subtle move hover pill
-REV_SEL_BG = (33, 62, 52)               # rgba(16, 185, 129, 0.18) on warm charcoal
-REV_SEL_BORDER = (16, 185, 129)         # #10B981 emerald active border
-REV_BTN_BG = (52, 51, 49)               # #343331 nav button surface
-REV_BTN_HOVER = (64, 62, 59)            # #403E3B nav button hover
-REV_BTN_DISABLED = (41, 40, 38)         # #292826 disabled nav button
-REV_BTN_BORDER = (72, 70, 67)           # rgba(255, 255, 255, 0.10) warm border
-REV_BTN_SPECULAR = (68, 66, 63)         # subtle warm top highlight
-REV_PANEL_BORDER = (62, 60, 57)         # refined panel outline
-REV_TEXT_PRIMARY = (245, 245, 244)      # #F5F5F4 crisp notation text
-REV_TEXT_MUTED = (154, 148, 144)        # muted warm stone move numbers
-REV_ICON_DISABLED = (94, 90, 86)        # muted disabled nav icon
-REV_SCROLL_THUMB = (78, 75, 71)         # subtle warm scrollbar thumb
+# ── Quiet walnut & soft sage Move Review palette (low-glare matte) ────
+REV_OPENING_BG = (42, 40, 37)           # #2A2825 opening strip surface
+REV_OPENING_BORDER = (56, 53, 49)       # #383531 soft whisper border
+REV_ECO_TEXT = (148, 172, 126)          # #94AC7E soft sage ECO code
+REV_OPENING_TEXT = (212, 207, 198)      # #D4CFC6 glare-free parchment title
+REV_PANEL_BG = (39, 37, 34)             # #272522 move panel base
+REV_ROW_ALT = (44, 42, 39)              # #2C2A27 gentle +5 zebra step
+REV_ROW_HOVER = (55, 52, 48)            # #373430 borderless move hover pill
+REV_SEL_BG = (62, 74, 54)               # #3E4A36 calm muted olive-sage active move
+REV_SEL_BORDER = (106, 128, 88)         # #6A8058 soft sage hairline
+REV_SEL_TEXT = (234, 236, 228)          # #EAECE4 calm active move text
+REV_REVIEW_BG = (74, 66, 52)            # #4A4234 warm muted ochre-sand history review
+REV_REVIEW_BORDER = (126, 112, 86)      # #7E7056 warm sand hairline
+REV_REVIEW_TEXT = (236, 231, 220)       # #ECE7DC warm cream active review text
+REV_DOCK_BG = (39, 37, 34)              # #272522 unified recessed nav dock
+REV_BTN_BG = (49, 47, 43)               # #312F2B flush inner segment when enabled
+REV_BTN_HOVER = (61, 58, 53)            # #3D3A35 soft hover lift
+REV_BTN_PRESSED = (44, 42, 38)          # #2C2A26 calm pressed state
+REV_BTN_DISABLED = (39, 37, 34)         # #272522 blends quietly into dock
+REV_BTN_BORDER = (56, 53, 49)           # #383531 whisper dock border
+REV_BTN_SPECULAR = (64, 61, 56)         # retained compatibility token
+REV_PANEL_BORDER = (56, 53, 49)         # #383531 whisper panel outline
+REV_TEXT_PRIMARY = (214, 209, 201)      # #D6D1C9 glare-free parchment notation
+REV_TEXT_MUTED = (146, 141, 133)        # #928D85 warm stone move numbers
+REV_ICON_ENABLED = (206, 201, 193)      # #CEC9C1 calm nav icon
+REV_ICON_HOVER = (232, 228, 220)        # #E8E4DC lifted nav icon on hover
+REV_ICON_DISABLED = (106, 101, 94)      # #6A655E quiet readable disabled icon
+REV_SCROLL_THUMB = (78, 74, 68)         # subtle warm scrollbar thumb
+REV_SCROLL_THUMB_HOVER = (106, 101, 93) # gentle scrollbar hover highlight
+REV_STATUS_TEXT = (158, 153, 145)       # #9E9991 calm turn status footer
+REV_STATUS_CHECK = (212, 140, 122)      # #D48C7A muted terracotta check status
+REV_STATUS_ACCENT = (150, 178, 124)     # #96B27C muted sage notice/result status
 
 
 _TC_FONT_PATH_CACHE: dict[str, str | None] = {}
@@ -881,9 +897,24 @@ class GameScreen(BaseScreen):
         self._popup_shadow_surface: pygame.Surface | None = None
         self._show_resign_confirm = False
         self._resign_confirm_anim: float = 0.0
+        self._show_restart_confirm = False
+        self._restart_confirm_anim: float = 0.0
         self._opponent_image: str = str(opponent["image"])
-        self._san_surface_cache: dict[tuple[str, bool, bool], pygame.Surface] = {}
+        self._san_surface_cache: dict[tuple[str, bool, str], pygame.Surface] = {}
         self._review_icon_cache: dict[tuple[str, int, tuple[int, int, int]], pygame.Surface] = {}
+        self._ui_shape_cache: dict[
+            tuple[
+                int,
+                int,
+                int,
+                tuple[int, int, int, int] | None,
+                tuple[int, int, int, int] | None,
+                int,
+            ],
+            pygame.Surface,
+        ] = {}
+        self._moves_layer: pygame.Surface | None = None
+        self._scroll_fade_cache: dict[tuple[int, int, bool], pygame.Surface] = {}
         self._text_surface_cache: dict[
             tuple[int, str, tuple[int, int, int]], pygame.Surface
         ] = {}
@@ -1430,7 +1461,7 @@ class GameScreen(BaseScreen):
             int(150 * self._layout_scale),
             profile_zone_bottom + opening_gap,
         )
-        opening_h = max(38, round(46 * self._scale))
+        opening_h = max(38, round(44 * self._scale))
         self._opening_rect = pygame.Rect(
             content_left, opening_top, content_width, opening_h
         )
@@ -1438,35 +1469,39 @@ class GameScreen(BaseScreen):
         bottom_pad = max(12, int(SPACE_MD * self._scale))
         ctrl_h = max(38, int(46 * self._scale))
         ctrl_top = self.height - bottom_pad - ctrl_h
-        footer_h = max(20, int(22 * self._scale))
-        footer_top = ctrl_top - max(4, int(6 * self._scale)) - footer_h
+        footer_h = max(20, round(24 * self._scale))
+        footer_top = ctrl_top - max(6, round(8 * self._scale)) - footer_h
         self._footer_rect = pygame.Rect(
             content_left, footer_top, content_width, footer_h
         )
 
-        # Compact Chess.com-inspired 4-button review navigation bar (|<  <  >  >|)
-        review_h = max(32, round(38 * self._scale))
-        review_gap = max(6, round(7 * self._scale))
-        review_top = footer_top - review_gap - review_h
+        # Unified matte 4-segment review navigation dock (|<  <  >  >|)
+        review_h = max(36, round(40 * self._scale))
+        review_gap = max(8, round(10 * self._scale))
+        review_top = footer_top - max(7, round(9 * self._scale)) - review_h
         self._review_bar_rect = pygame.Rect(
             content_left, review_top, content_width, review_h
         )
+        dock_pad = max(3, round(4 * self._scale))
         nav_keys = ("first", "prev", "next", "last")
-        nav_gap = max(5, round(7 * self._scale))
-        nav_w = max(24, (content_width - nav_gap * (len(nav_keys) - 1)) // len(nav_keys))
+        nav_gap = max(3, round(4 * self._scale))
+        inner_w = max(40, content_width - dock_pad * 2)
+        inner_h = max(24, review_h - dock_pad * 2)
+        nav_w = max(20, (inner_w - nav_gap * (len(nav_keys) - 1)) // len(nav_keys))
         nav_total_w = nav_w * len(nav_keys) + nav_gap * (len(nav_keys) - 1)
         nav_left = content_left + (content_width - nav_total_w) // 2
+        nav_top = review_top + dock_pad
         self._review_buttons: dict[str, Button] = {}
         for idx, key in enumerate(nav_keys):
             rect = pygame.Rect(
                 nav_left + idx * (nav_w + nav_gap),
-                review_top,
+                nav_top,
                 nav_w,
-                review_h,
+                inner_h,
             )
             self._review_buttons[key] = self._make_control_button(rect, color=REV_BTN_BG)
 
-        moves_top = self._opening_rect.bottom + max(6, int(SPACE_XS * self._scale))
+        moves_top = self._opening_rect.bottom + max(8, round(10 * self._scale))
         moves_bottom = review_top - review_gap
         self._moves_rect = pygame.Rect(
             content_left,
@@ -1474,8 +1509,8 @@ class GameScreen(BaseScreen):
             content_width,
             max(80, moves_bottom - moves_top),
         )
-        self._moves_pad_y = max(5, round(6 * self._scale))
-        self._move_row_h = max(24, round(29 * self._scale))
+        self._moves_pad_y = max(6, round(8 * self._scale))
+        self._move_row_h = max(26, round(32 * self._scale))
 
         # Lower control button (Resign / New Game when match ends)
         self._btn_resign = self._make_control_button(
@@ -1485,6 +1520,7 @@ class GameScreen(BaseScreen):
         # ── endgame popup modal (responsive layout) ───────────────────
         self._build_endgame_dialog_layout()
         self._build_resign_confirm_layout()
+        self._build_restart_confirm_layout()
 
         # Trigger greeting only AFTER the entire screen & assets are ready
         # (when defer_greeting=True, App calls on_transition_complete() once fade-in finishes).
@@ -1813,6 +1849,7 @@ class GameScreen(BaseScreen):
                 self._game_started
                 and self._show_endgame_popup
                 and not self._menu.is_open
+                and not self._show_restart_confirm
             ):
                 if event.type == pygame.KEYDOWN or (
                     hasattr(event, "pos")
@@ -1829,11 +1866,34 @@ class GameScreen(BaseScreen):
             if action is not None:
                 self._handle_menu_action(action)
                 continue
-            if self._menu.is_open and self._show_resign_confirm:
-                self._close_resign_confirm()
+            if self._menu.is_open:
+                if self._show_resign_confirm:
+                    self._close_resign_confirm()
+                if self._show_restart_confirm:
+                    self._close_restart_confirm()
             if menu_was_open or self._menu.is_open:
                 self._board.cancel_annotation_drag()
                 continue
+
+            if self._show_restart_confirm:
+                if event.type == pygame.KEYDOWN:
+                    if event.key == pygame.K_ESCAPE:
+                        self._close_restart_confirm()
+                    continue
+                if self._btn_restart_cancel.handle_event(event):
+                    self._close_restart_confirm()
+                    continue
+                if self._btn_restart_confirm.handle_event(event):
+                    self._confirm_restart()
+                    continue
+                if event.type == pygame.MOUSEMOTION:
+                    continue
+                if event.type == pygame.MOUSEBUTTONDOWN and event.button in (1, 3):
+                    if not self._restart_confirm_rect.collidepoint(event.pos):
+                        self._close_restart_confirm()
+                    continue
+                if event.type == pygame.MOUSEBUTTONUP:
+                    continue
 
             if self._game_started:
                 self._handle_match_event(event)
@@ -1916,6 +1976,24 @@ class GameScreen(BaseScreen):
                 self._bubble_text_anim_elapsed + clamped_dt,
             )
 
+        for button in (
+            self._btn_restart_cancel,
+            self._btn_restart_confirm,
+        ):
+            button.update(dt)
+        if self._show_restart_confirm:
+            if self._reduced_motion:
+                self._restart_confirm_anim = 1.0
+            elif self._restart_confirm_anim < 1.0:
+                step = clamped_dt / max(0.01, RESIGN_CONFIRM_ANIM_DURATION)
+                self._restart_confirm_anim = min(1.0, self._restart_confirm_anim + step)
+        elif self._restart_confirm_anim > 0.0:
+            if self._reduced_motion:
+                self._restart_confirm_anim = 0.0
+            else:
+                step = clamped_dt / max(0.01, RESIGN_CONFIRM_ANIM_DURATION)
+                self._restart_confirm_anim = max(0.0, self._restart_confirm_anim - step)
+
         if self._game_started:
             for button in (
                 self._btn_resign,
@@ -1989,10 +2067,11 @@ class GameScreen(BaseScreen):
     def captures_escape(self) -> bool:
         """Esc cancels open dropdowns, premoves, promotion selector, annotations, or modals."""
         if not self._game_started:
-            return self._time_dropdown_open
+            return self._time_dropdown_open or self._show_restart_confirm
         return (
             self._board.promotion_pending
             or self._show_resign_confirm
+            or self._show_restart_confirm
             or self._show_endgame_popup
             or self.is_reviewing
             or self._board.has_premoves
@@ -2061,6 +2140,8 @@ class GameScreen(BaseScreen):
         self._popup_anim_elapsed = 0.0
         self._show_resign_confirm = False
         self._resign_confirm_anim = 0.0
+        self._show_restart_confirm = False
+        self._restart_confirm_anim = 0.0
         self._notice_text = None
         self._notice_timer = 0.0
         self._fallback_notified = False
@@ -2173,6 +2254,7 @@ class GameScreen(BaseScreen):
         """Lock the board, pause clocks, stop stale voice/bubble, and reveal result UI."""
         if self._game is not None and self._game.is_game_over:
             self._close_resign_confirm(immediate=True)
+            self._close_restart_confirm(immediate=True)
             self._speech.dismiss_immediately()
             self._chat_text = ""
             self._last_bubble_msg = ""
@@ -2262,15 +2344,7 @@ class GameScreen(BaseScreen):
 
     def _handle_menu_action(self, action: str) -> None:
         if action == "restart":
-            if self._game_started:
-                self._begin_new_game()
-            else:
-                self._game.reset()
-                self._board.attach_game(
-                    self._game,
-                    flipped=self._selected_side == "Black",
-                )
-                self._sync_move_state(auto_scroll=True)
+            self._open_restart_confirm()
         elif action == "opponent_select":
             self.next_screen = "opponent_select"
         elif action == "dashboard":
@@ -2285,10 +2359,45 @@ class GameScreen(BaseScreen):
         """True while the Chess.com-style resign confirmation popover is open."""
         return self._show_resign_confirm
 
+    @property
+    def is_restart_confirm_open(self) -> bool:
+        """True while the restart confirmation popover is open."""
+        return self._show_restart_confirm
+
+    def _open_restart_confirm(self) -> None:
+        """Open the 'Are you sure you want to restart?' confirmation popover."""
+        self._close_resign_confirm(immediate=True)
+        self._time_dropdown_open = False
+        self._board.cancel_drag()
+        self._board.cancel_annotation_drag()
+        self._show_restart_confirm = True
+        self._restart_confirm_anim = 1.0 if self._reduced_motion else 0.0
+
+    def _close_restart_confirm(self, *, immediate: bool = False) -> None:
+        """Dismiss the restart confirmation popover (smoothly unless immediate=True)."""
+        self._show_restart_confirm = False
+        if immediate or self._reduced_motion:
+            self._restart_confirm_anim = 0.0
+
+    def _confirm_restart(self) -> None:
+        """Execute a confirmed restart for either an active/ended match or setup board."""
+        self._close_restart_confirm(immediate=True)
+        if self._game_started:
+            self._begin_new_game()
+        else:
+            assert self._game is not None
+            self._game.reset()
+            self._board.attach_game(
+                self._game,
+                flipped=self._selected_side == "Black",
+            )
+            self._sync_move_state(auto_scroll=True)
+
     def _open_resign_confirm(self) -> None:
         """Open the resign confirmation popover when a match is active."""
         if not self._is_game_active:
             return
+        self._close_restart_confirm(immediate=True)
         self._board.cancel_drag()
         self._board.cancel_annotation_drag()
         self._show_resign_confirm = True
@@ -2679,10 +2788,10 @@ class GameScreen(BaseScreen):
         """Return screen-space rect of SAN move cell *ply* (shared by draw & click hit-test)."""
         rect = self._moves_rect
         compact = rect.width < 200
-        pad_x = 4 if compact else max(8, round(10 * self._scale))
+        pad_x = 5 if compact else max(10, round(12 * self._scale))
         num_w = 22 if compact else max(28, round(34 * self._scale))
         col_gap = 2 if compact else max(6, round(8 * self._scale))
-        right_scroll_pad = 6 if compact else max(10, round(12 * self._scale))
+        right_scroll_pad = 8 if compact else max(14, round(16 * self._scale))
         avail_w = max(40, rect.width - pad_x - num_w - col_gap - right_scroll_pad)
         col_w = avail_w // 2
         white_x = rect.left + pad_x + num_w + (2 if compact else max(4, round(6 * self._scale)))
@@ -2695,11 +2804,12 @@ class GameScreen(BaseScreen):
             - self._move_scroll_y
         )
         cell_x = white_x if (ply % 2 == 0) else black_x
+        v_inset = 2 if compact else 3
         return pygame.Rect(
             cell_x,
-            row_y + 2,
+            row_y + v_inset,
             max(20, col_w - (2 if compact else 4)),
-            self._move_row_h - 4,
+            max(16, self._move_row_h - v_inset * 2),
         )
 
     def _ply_at_pos(self, pos: tuple[int, int]) -> int | None:
@@ -3081,13 +3191,24 @@ class GameScreen(BaseScreen):
             if (
                 (self._show_resign_confirm or self._resign_confirm_anim > 0.01)
                 and not self._show_endgame_popup
+                and not self._show_restart_confirm
                 and not self._menu.is_open
             ):
                 self._draw_resign_confirm_popover()
         else:
             self._draw_setup_panel()
+        if (
+            (self._show_restart_confirm or self._restart_confirm_anim > 0.01)
+            and not self._menu.is_open
+        ):
+            self._draw_restart_confirm_popover()
         self._menu.draw(self.screen)
-        if self._game_started and self._show_endgame_popup and not self._menu.is_open:
+        if (
+            self._game_started
+            and self._show_endgame_popup
+            and not self._show_restart_confirm
+            and not self._menu.is_open
+        ):
             self._draw_endgame_popup()
 
     def _draw_player_bars(self) -> None:
@@ -4116,81 +4237,234 @@ class GameScreen(BaseScreen):
             cls._tc_chevron_cache[key] = scaled
         surf.blit(scaled, scaled.get_rect(center=center))
 
+    def _get_aa_rounded_rect(
+        self,
+        size: tuple[int, int],
+        radius: int,
+        fill_rgba: tuple[int, int, int, int] | None,
+        border_rgba: tuple[int, int, int, int] | None = None,
+        border_width: int = 1,
+    ) -> pygame.Surface:
+        """Render and cache a 2x-supersampled anti-aliased rounded box or mask."""
+        w = max(1, int(size[0]))
+        h = max(1, int(size[1]))
+        rad = max(0, int(radius))
+        bw = max(1, int(border_width))
+        key = (w, h, rad, fill_rgba, border_rgba, bw)
+        cached = self._ui_shape_cache.get(key)
+        if cached is not None:
+            return cached
+
+        hi_w, hi_h = w * 2, h * 2
+        hi_rad = max(0, min(rad * 2, min(w, h)))
+        base_col = fill_rgba if fill_rgba is not None else border_rgba
+        hi_surf = pygame.Surface((hi_w, hi_h), pygame.SRCALPHA)
+        if base_col is not None:
+            hi_surf.fill((base_col[0], base_col[1], base_col[2], 0))
+
+        if fill_rgba is not None:
+            pygame.draw.rect(
+                hi_surf,
+                fill_rgba,
+                (0, 0, hi_w, hi_h),
+                border_radius=hi_rad,
+            )
+        if border_rgba is not None:
+            stroke = max(2, bw * 2)
+            if fill_rgba is not None and border_rgba[3] < 255:
+                border_surf = pygame.Surface((hi_w, hi_h), pygame.SRCALPHA)
+                border_surf.fill((border_rgba[0], border_rgba[1], border_rgba[2], 0))
+                pygame.draw.rect(
+                    border_surf,
+                    border_rgba,
+                    (0, 0, hi_w, hi_h),
+                    width=stroke,
+                    border_radius=hi_rad,
+                )
+                hi_surf.blit(border_surf, (0, 0))
+            else:
+                pygame.draw.rect(
+                    hi_surf,
+                    border_rgba,
+                    (0, 0, hi_w, hi_h),
+                    width=stroke,
+                    border_radius=hi_rad,
+                )
+
+        scaled = pygame.transform.smoothscale(hi_surf, (w, h))
+        if pygame.display.get_surface() is not None:
+            try:
+                scaled = scaled.convert_alpha()
+            except pygame.error:
+                pass
+        if len(self._ui_shape_cache) >= 128:
+            self._ui_shape_cache.pop(next(iter(self._ui_shape_cache)))
+        self._ui_shape_cache[key] = scaled
+        return scaled
+
+    def _get_scroll_fade(self, width: int, height: int, from_top: bool) -> pygame.Surface:
+        """Return cached vertical edge fade overlay for the scrolled move list."""
+        w = max(1, int(width))
+        h = max(1, int(height))
+        key = (w, h, bool(from_top))
+        cached = self._scroll_fade_cache.get(key)
+        if cached is not None:
+            return cached
+
+        strip = pygame.Surface((1, h), pygame.SRCALPHA)
+        denom = max(1, h - 1)
+        for y in range(h):
+            frac = (y / denom) if from_top else ((h - 1 - y) / denom)
+            alpha = max(0, min(255, round(235 * ((1.0 - frac) ** 1.6))))
+            strip.set_at((0, y), (REV_PANEL_BG[0], REV_PANEL_BG[1], REV_PANEL_BG[2], alpha))
+        scaled = pygame.transform.scale(strip, (w, h))
+        if pygame.display.get_surface() is not None:
+            try:
+                scaled = scaled.convert_alpha()
+            except pygame.error:
+                pass
+        if len(self._scroll_fade_cache) >= 16:
+            self._scroll_fade_cache.pop(next(iter(self._scroll_fade_cache)))
+        self._scroll_fade_cache[key] = scaled
+        return scaled
+
     def _draw_started_panel(self) -> None:
-        # 1. Opening banner (2-line wrapped so complete ECO repertoire names are fully visible)
-        pygame.draw.rect(
-            self.screen,
-            _PANEL,
-            self._opening_rect,
-            border_radius=max(6, int(8 * self._scale)),
+        # 1. Quiet opening banner (typographic ECO separation, no boxed chip clutter)
+        op_rad = max(8, round(10 * self._scale))
+        opening_bg = self._get_aa_rounded_rect(
+            self._opening_rect.size,
+            op_rad,
+            REV_OPENING_BG + (255,),
+            REV_OPENING_BORDER + (255,),
+            1,
         )
-        pygame.draw.rect(
-            self.screen,
-            _BORDER,
-            self._opening_rect,
-            width=1,
-            border_radius=max(6, int(8 * self._scale)),
-        )
-        pad_x = max(8, int(11 * self._scale))
+        self.screen.blit(opening_bg, self._opening_rect.topleft)
+
+        pad_x = max(9, round(13 * self._scale))
         avail_w = max(40, self._opening_rect.width - pad_x * 2)
-        full_opening_label = (
-            f"{self._current_eco} · {self._current_opening}"
-            if self._current_eco
-            else f"Opening: {self._current_opening}"
-        )
-        op_font = self._font_opening
-        op_lines = self._get_wrapped_lines(full_opening_label, op_font, _TEXT, avail_w)
-        if len(op_lines) > 2:
-            op_font = self._font_opening_compact
-            op_lines = self._get_wrapped_lines(full_opening_label, op_font, _TEXT, avail_w)
-        if len(op_lines) > 2:
-            # Clamp gracefully to 2 lines on ultra-narrow viewports
-            words = full_opening_label.split()
+
+        def _fit_opening_lines(
+            font: pygame.font.Font, text: str, color: tuple[int, int, int], max_w: int
+        ) -> list[pygame.Surface]:
+            lines = self._get_wrapped_lines(text, font, color, max_w)
+            if len(lines) <= 2:
+                return lines
+            words = text.split()
             first_str = ""
             rest_idx = 0
             for idx, word in enumerate(words):
                 cand = f"{first_str} {word}".strip()
-                if first_str and op_font.size(cand)[0] > avail_w:
+                if first_str and font.size(cand)[0] > max_w:
                     rest_idx = idx
                     break
                 first_str = cand
                 rest_idx = idx + 1
-            second_str = self._ellipsize(" ".join(words[rest_idx:]), op_font, avail_w)
-            op_lines = [
-                self._get_cached_text(op_font, first_str, _TEXT),
-                self._get_cached_text(op_font, second_str, _TEXT),
+            second_str = self._ellipsize(" ".join(words[rest_idx:]), font, max_w)
+            return [
+                self._get_cached_text(font, first_str, color),
+                self._get_cached_text(font, second_str, color),
             ]
-        line_h = op_font.get_linesize()
-        total_op_h = len(op_lines) * line_h
-        start_y = self._opening_rect.top + max(2, (self._opening_rect.height - total_op_h) // 2)
-        for idx, line_surf in enumerate(op_lines):
-            self.screen.blit(
-                line_surf,
-                (self._opening_rect.left + pad_x, start_y + idx * line_h),
+
+        op_font = self._font_opening
+        if self._current_eco:
+            eco_gap = max(8, round(10 * self._scale))
+            eco_surf = self._get_cached_text(op_font, self._current_eco, REV_ECO_TEXT)
+            title_avail_w = max(24, avail_w - eco_surf.get_width() - eco_gap)
+            op_lines = self._get_wrapped_lines(
+                self._current_opening, op_font, REV_OPENING_TEXT, title_avail_w
             )
+            if len(op_lines) > 2:
+                op_font = self._font_opening_compact
+                eco_surf = self._get_cached_text(op_font, self._current_eco, REV_ECO_TEXT)
+                title_avail_w = max(24, avail_w - eco_surf.get_width() - eco_gap)
+                op_lines = _fit_opening_lines(
+                    op_font, self._current_opening, REV_OPENING_TEXT, title_avail_w
+                )
+            title_x = self._opening_rect.left + pad_x + eco_surf.get_width() + eco_gap
+            if len(op_lines) == 1:
+                self.screen.blit(
+                    eco_surf,
+                    eco_surf.get_rect(
+                        midleft=(self._opening_rect.left + pad_x, self._opening_rect.centery)
+                    ),
+                )
+                self.screen.blit(
+                    op_lines[0],
+                    op_lines[0].get_rect(midleft=(title_x, self._opening_rect.centery)),
+                )
+            else:
+                line_h = op_font.get_linesize()
+                total_op_h = len(op_lines) * line_h
+                start_y = self._opening_rect.top + max(
+                    3, (self._opening_rect.height - total_op_h) // 2
+                )
+                first_cy = start_y + line_h // 2
+                self.screen.blit(
+                    eco_surf,
+                    eco_surf.get_rect(midleft=(self._opening_rect.left + pad_x, first_cy)),
+                )
+                for idx, line_surf in enumerate(op_lines):
+                    self.screen.blit(line_surf, (title_x, start_y + idx * line_h))
+        else:
+            op_lines = self._get_wrapped_lines(
+                self._current_opening, op_font, REV_TEXT_MUTED, avail_w
+            )
+            if len(op_lines) > 2:
+                op_font = self._font_opening_compact
+                op_lines = _fit_opening_lines(
+                    op_font, self._current_opening, REV_TEXT_MUTED, avail_w
+                )
+            if len(op_lines) == 1:
+                self.screen.blit(
+                    op_lines[0],
+                    op_lines[0].get_rect(
+                        midleft=(self._opening_rect.left + pad_x, self._opening_rect.centery)
+                    ),
+                )
+            else:
+                line_h = op_font.get_linesize()
+                total_op_h = len(op_lines) * line_h
+                start_y = self._opening_rect.top + max(
+                    3, (self._opening_rect.height - total_op_h) // 2
+                )
+                for idx, line_surf in enumerate(op_lines):
+                    self.screen.blit(
+                        line_surf,
+                        (self._opening_rect.left + pad_x, start_y + idx * line_h),
+                    )
 
         # 2. Scrollable two-column SAN move list (clickable to review any ply)
         self._draw_move_list()
 
-        # 2b. Compact Chess.com / Lichess move-review navigation bar (|<  <  >  >|)
+        # 2b. Unified matte 4-segment move-review dock (|<  <  >  >|)
         self._draw_review_bar()
 
-        # 3. Footer status / temporary notice
+        # 3. Quiet footer status / temporary notice
         if self._notice_text and self._notice_timer > 0:
-            footer_text, footer_color = self._notice_text, _ACCENT
+            footer_text, footer_color = self._notice_text, REV_STATUS_ACCENT
         else:
             footer_text = self._status_text()
-            footer_color = _ACCENT if self._result_text else _MUTED
+            if self._result_text:
+                footer_color = REV_STATUS_ACCENT
+            elif "Check" in footer_text:
+                footer_color = REV_STATUS_CHECK
+            else:
+                footer_color = REV_STATUS_TEXT
         if footer_text:
+            footer_pad_x = max(2, round(3 * self._scale))
             footer_surf = self._get_cached_text(
                 self._font_small,
-                self._ellipsize(footer_text, self._font_small, self._footer_rect.width),
+                self._ellipsize(
+                    footer_text,
+                    self._font_small,
+                    max(20, self._footer_rect.width - footer_pad_x),
+                ),
                 footer_color,
             )
             self.screen.blit(
                 footer_surf,
                 footer_surf.get_rect(
-                    midleft=(self._footer_rect.left, self._footer_rect.centery)
+                    midleft=(self._footer_rect.left + footer_pad_x, self._footer_rect.centery)
                 ),
             )
 
@@ -4206,94 +4480,113 @@ class GameScreen(BaseScreen):
 
     def _draw_move_list(self) -> None:
         rect = self._moves_rect
-        radius = max(8, round(10 * self._scale))
-        pygame.draw.rect(self.screen, REV_PANEL_BG, rect, border_radius=radius)
-        pygame.draw.rect(
-            self.screen, REV_PANEL_BORDER, rect, width=1, border_radius=radius
-        )
+        w = max(1, rect.width)
+        h = max(1, rect.height)
+        radius = max(9, round(11 * self._scale))
 
         san_moves = self._game.san_moves if self._game is not None else []
         if not san_moves:
+            panel_surf = self._get_aa_rounded_rect(
+                (w, h), radius, REV_PANEL_BG + (255,), REV_PANEL_BORDER + (255,), 1
+            )
+            self.screen.blit(panel_surf, rect.topleft)
             hint = self._get_cached_text(
                 self._font_move_num, "Make a move to start notation", REV_TEXT_MUTED
             )
             self.screen.blit(hint, hint.get_rect(center=rect.center))
             return
 
-        compact = rect.width < 200
-        pad_x = 4 if compact else max(8, round(10 * self._scale))
-        num_w = 22 if compact else max(28, round(34 * self._scale))
-        num_right = rect.left + pad_x + num_w - (2 if compact else max(4, round(6 * self._scale)))
-        active_ply = self.viewed_ply
+        if self._moves_layer is None or self._moves_layer.get_size() != (w, h):
+            self._moves_layer = pygame.Surface((w, h), pygame.SRCALPHA)
+        layer = self._moves_layer
+        layer.fill(REV_PANEL_BG + (255,))
 
-        prev_clip = self.screen.get_clip()
-        self.screen.set_clip(rect.inflate(-2, -2))
+        compact = w < 200
+        pad_x = 5 if compact else max(10, round(12 * self._scale))
+        num_w = 22 if compact else max(28, round(34 * self._scale))
+        num_right = pad_x + num_w - (2 if compact else max(4, round(6 * self._scale)))
+        active_ply = self.viewed_ply
+        reviewing = self.is_reviewing
 
         total_pairs = (len(san_moves) + 1) // 2
         for pair_idx in range(total_pairs):
-            row_y = (
-                rect.top
-                + self._moves_pad_y
-                + pair_idx * self._move_row_h
-                - self._move_scroll_y
+            local_row_y = (
+                self._moves_pad_y + pair_idx * self._move_row_h - self._move_scroll_y
             )
-            if row_y + self._move_row_h < rect.top or row_y > rect.bottom:
+            if local_row_y + self._move_row_h <= 0 or local_row_y >= h:
                 continue
 
-            row_rect = pygame.Rect(
-                rect.left + 1, row_y, rect.width - 2, self._move_row_h
-            )
+            local_row_rect = pygame.Rect(0, local_row_y, w, self._move_row_h)
             if pair_idx % 2 == 1:
-                pygame.draw.rect(self.screen, REV_ROW_ALT, row_rect)
+                pygame.draw.rect(layer, REV_ROW_ALT + (255,), local_row_rect)
 
             num_surf = self._get_cached_text(
                 self._font_move_num, f"{pair_idx + 1}.", REV_TEXT_MUTED
             )
-            self.screen.blit(
+            layer.blit(
                 num_surf,
-                num_surf.get_rect(midright=(num_right, row_rect.centery)),
+                num_surf.get_rect(midright=(num_right, local_row_rect.centery)),
             )
 
             w_ply = pair_idx * 2
             self._draw_san_cell(
                 san_moves[w_ply],
-                self._move_cell_rect(w_ply),
+                self._move_cell_rect(w_ply).move(-rect.left, -rect.top),
                 is_white=True,
                 active=(w_ply == active_ply),
                 hovered=(w_ply == self._hovered_move_ply),
+                review=(reviewing and w_ply == active_ply),
+                target=layer,
             )
 
             b_ply = w_ply + 1
             if b_ply < len(san_moves):
                 self._draw_san_cell(
                     san_moves[b_ply],
-                    self._move_cell_rect(b_ply),
+                    self._move_cell_rect(b_ply).move(-rect.left, -rect.top),
                     is_white=False,
                     active=(b_ply == active_ply),
                     hovered=(b_ply == self._hovered_move_ply),
+                    review=(reviewing and b_ply == active_ply),
+                    target=layer,
                 )
-
-        self.screen.set_clip(prev_clip)
 
         max_scroll = self._max_move_scroll()
         if max_scroll > 0:
+            fade_h = min(max(12, round(16 * self._scale)), max(1, h // 4))
+            if self._move_scroll_y > 0:
+                layer.blit(self._get_scroll_fade(w, fade_h, True), (0, 0))
+            if self._move_scroll_y < max_scroll:
+                layer.blit(self._get_scroll_fade(w, fade_h, False), (0, h - fade_h))
+
+        mask = self._get_aa_rounded_rect((w, h), radius, (255, 255, 255, 255))
+        layer.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+        self.screen.blit(layer, rect.topleft)
+
+        if max_scroll > 0:
             track_w = max(4, round(4 * self._scale))
-            track_rect = pygame.Rect(
-                rect.right - track_w - 4,
-                rect.top + 6,
-                track_w,
-                rect.height - 12,
-            )
+            right_inset = max(5, round(6 * self._scale))
+            v_inset = max(8, round(10 * self._scale))
+            track_h = max(24, h - v_inset * 2)
             total_h = total_pairs * self._move_row_h + self._moves_pad_y * 2
-            thumb_h = max(22, int(track_rect.height * (rect.height / total_h)))
+            thumb_h = max(22, min(track_h, int(track_h * (h / max(1, total_h)))))
             ratio = self._move_scroll_y / max_scroll
-            thumb_y = track_rect.top + int((track_rect.height - thumb_h) * ratio)
-            pygame.draw.rect(
-                self.screen,
-                REV_SCROLL_THUMB,
-                (track_rect.left, thumb_y, track_w, thumb_h),
-                border_radius=track_w // 2,
+            thumb_y = rect.top + v_inset + int((track_h - thumb_h) * ratio)
+            thumb_x = rect.right - track_w - right_inset
+            thumb_col = (
+                REV_SCROLL_THUMB_HOVER
+                if rect.collidepoint(pygame.mouse.get_pos())
+                else REV_SCROLL_THUMB
             )
+            thumb_surf = self._get_aa_rounded_rect(
+                (track_w, thumb_h), max(2, track_w // 2), thumb_col + (255,)
+            )
+            self.screen.blit(thumb_surf, (thumb_x, thumb_y))
+
+        border_surf = self._get_aa_rounded_rect(
+            (w, h), radius, None, REV_PANEL_BORDER + (255,), 1
+        )
+        self.screen.blit(border_surf, rect.topleft)
 
     @classmethod
     def _load_notation_piece_icon(
@@ -4325,36 +4618,43 @@ class GameScreen(BaseScreen):
             dst_a = pygame.surfarray.pixels_alpha(tinted)
 
             if is_white:
-                # Chess.com white move figurine: solid crisp bright silhouette
                 dst_rgb[:, :, 0] = color[0]
                 dst_rgb[:, :, 1] = color[1]
                 dst_rgb[:, :, 2] = color[2]
                 dst_a[:, :] = np.clip(alpha, 0, 255).astype(np.uint8)
             else:
-                # Chess.com black move figurine: crisp dark interior with clean bright outline/details
-                # White SVG highlights/details stay bright while body gets subtle warm charcoal tone
                 is_detail = lum > 110.0
-                body = (92, 88, 84)
-                edge = (224, 220, 214) if color == REV_TEXT_PRIMARY else (210, 245, 232)
-                dst_rgb[:, :, 0] = np.where(is_detail, edge[0], body[0])
-                dst_rgb[:, :, 1] = np.where(is_detail, edge[1], body[1])
-                dst_rgb[:, :, 2] = np.where(is_detail, edge[2], body[2])
-                # Add crisp outer rim so dark pieces pop sharply on #242321 / #2E2C2A
+                body = (76, 73, 68)
+                if color == REV_SEL_TEXT:
+                    edge = (204, 210, 196)
+                elif color == REV_REVIEW_TEXT:
+                    edge = (208, 200, 186)
+                else:
+                    edge = (180, 175, 166)
+
                 a_mask = alpha > 40.0
-                shifted = (
+                inner1 = (
                     np.roll(a_mask, 1, axis=0)
                     & np.roll(a_mask, -1, axis=0)
                     & np.roll(a_mask, 1, axis=1)
                     & np.roll(a_mask, -1, axis=1)
-                    & np.roll(a_mask, 2, axis=0)
+                    & np.roll(a_mask, (1, 1), axis=(0, 1))
+                    & np.roll(a_mask, (-1, 1), axis=(0, 1))
+                    & np.roll(a_mask, (1, -1), axis=(0, 1))
+                    & np.roll(a_mask, (-1, -1), axis=(0, 1))
+                )
+                inner2 = (
+                    np.roll(a_mask, 2, axis=0)
                     & np.roll(a_mask, -2, axis=0)
                     & np.roll(a_mask, 2, axis=1)
                     & np.roll(a_mask, -2, axis=1)
                 )
-                is_rim = a_mask & (~shifted)
-                dst_rgb[:, :, 0] = np.where(is_rim, edge[0], dst_rgb[:, :, 0])
-                dst_rgb[:, :, 1] = np.where(is_rim, edge[1], dst_rgb[:, :, 1])
-                dst_rgb[:, :, 2] = np.where(is_rim, edge[2], dst_rgb[:, :, 2])
+                rim1 = a_mask & (~inner1)
+                rim2 = inner1 & (~inner2)
+                mix = np.where(is_detail | rim1, 1.0, np.where(rim2, 0.45, 0.0))
+                dst_rgb[:, :, 0] = np.round(body[0] + (edge[0] - body[0]) * mix).astype(np.uint8)
+                dst_rgb[:, :, 1] = np.round(body[1] + (edge[1] - body[1]) * mix).astype(np.uint8)
+                dst_rgb[:, :, 2] = np.round(body[2] + (edge[2] - body[2]) * mix).astype(np.uint8)
                 dst_a[:, :] = np.clip(alpha, 0, 255).astype(np.uint8)
 
             del dst_rgb
@@ -4374,18 +4674,23 @@ class GameScreen(BaseScreen):
             return None
 
     def _get_san_surface(
-        self, san: str, active: bool, is_white: bool = True
+        self, san: str, active: bool, is_white: bool = True, review: bool = False
     ) -> pygame.Surface:
-        """Render sharp, naturally kerned SAN with 3x-supersampled SVG piece figurines."""
-        key = (san, is_white, active)
+        """Render soft, naturally kerned SAN with 3x-supersampled SVG piece figurines."""
+        state = "review" if (active and review) else ("live" if active else "idle")
+        key = (san, is_white, state)
         cached = self._san_surface_cache.get(key)
         if cached is not None:
             return cached
 
-        text_color = (236, 253, 245) if active else REV_TEXT_PRIMARY
+        text_color = (
+            REV_REVIEW_TEXT
+            if state == "review"
+            else (REV_SEL_TEXT if state == "live" else REV_TEXT_PRIMARY)
+        )
         compact = self._moves_rect.width < 200
-        icon_size = 11 if compact else max(13, round(15 * self._scale))
-        icon_gap = 1 if compact else max(2, round(2.5 * self._scale))
+        icon_size = 11 if compact else max(13, round(14.5 * self._scale))
+        icon_gap = 2 if compact else max(3, round(4 * self._scale))
 
         # Split SAN into ordered parts: ("icon", piece_letter) or ("text", substring)
         parts: list[tuple[str, str]] = []
@@ -4433,10 +4738,7 @@ class GameScreen(BaseScreen):
         surf = pygame.Surface((max(1, total_w), max(1, max_h)), pygame.SRCALPHA)
         x = 0
         for idx, (kind, s) in enumerate(rendered):
-            # Align piece icons cleanly on the text visual baseline
             y = (max_h - s.get_height()) // 2
-            if kind == "icon":
-                y = max(0, y - 1)
             surf.blit(s, (x, y))
             x += s.get_width()
             if kind == "icon" and idx + 1 < len(rendered):
@@ -4452,48 +4754,48 @@ class GameScreen(BaseScreen):
         active: bool,
         hovered: bool = False,
         is_white: bool = True,
+        review: bool = False,
+        target: pygame.Surface | None = None,
     ) -> None:
-        pill_r = max(5, round(6 * self._scale))
-        pad_x = 3 if self._moves_rect.width < 200 else max(6, round(8 * self._scale))
-        text_surf = self._get_san_surface(san, active, is_white=is_white)
+        dest = target if target is not None else self.screen
+        pill_r = max(5, round(7 * self._scale))
+        pad_x = 4 if self._moves_rect.width < 200 else max(7, round(9 * self._scale))
+        text_surf = self._get_san_surface(
+            san, active, is_white=is_white, review=review
+        )
 
         if active:
-            # Subtle emerald pill highlight fitted cleanly to the cell
-            pygame.draw.rect(self.screen, REV_SEL_BG, cell_rect, border_radius=pill_r)
-            pygame.draw.rect(
-                self.screen, REV_SEL_BORDER, cell_rect, width=1, border_radius=pill_r
+            fill, border = (
+                (REV_REVIEW_BG, REV_REVIEW_BORDER)
+                if review
+                else (REV_SEL_BG, REV_SEL_BORDER)
             )
-            # Crisp 2px emerald bottom accent bar (Chess.com active move cue)
-            bar_inset = max(4, pill_r)
-            if cell_rect.width > bar_inset * 2:
-                pygame.draw.line(
-                    self.screen,
-                    REV_SEL_BORDER,
-                    (cell_rect.left + bar_inset, cell_rect.bottom - 1),
-                    (cell_rect.right - bar_inset, cell_rect.bottom - 1),
-                    width=2,
-                )
+            pill_surf = self._get_aa_rounded_rect(
+                cell_rect.size, pill_r, fill + (255,), border + (185,), 1
+            )
+            dest.blit(pill_surf, cell_rect.topleft)
         elif hovered:
-            pygame.draw.rect(
-                self.screen, REV_ROW_HOVER, cell_rect, border_radius=pill_r
+            hover_surf = self._get_aa_rounded_rect(
+                cell_rect.size, pill_r, REV_ROW_HOVER + (255,)
             )
+            dest.blit(hover_surf, cell_rect.topleft)
 
         max_w = max(1, cell_rect.width - pad_x * 2)
         if text_surf.get_width() > max_w:
             area = pygame.Rect(0, 0, max_w, text_surf.get_height())
-            self.screen.blit(
+            dest.blit(
                 text_surf,
                 (cell_rect.left + pad_x, cell_rect.centery - text_surf.get_height() // 2),
                 area=area,
             )
         else:
-            self.screen.blit(
+            dest.blit(
                 text_surf,
                 text_surf.get_rect(midleft=(cell_rect.left + pad_x, cell_rect.centery)),
             )
 
     def _draw_review_bar(self) -> None:
-        """Draw 4 modern Chess.com-inspired review controls (first, prev, next, last)."""
+        """Draw unified matte 4-segment review dock (first, prev, next, last)."""
         total = len(self._game.move_history) if self._game is not None else 0
         viewed = self.viewed_ply
         can_back = total > 0 and viewed >= 0
@@ -4504,53 +4806,36 @@ class GameScreen(BaseScreen):
             "next": can_fwd,
             "last": can_fwd,
         }
-        radius = max(7, round(9 * self._scale))
-        icon_sz = max(14, round(18 * self._scale))
+        dock_r = max(8, round(10 * self._scale))
+        dock_surf = self._get_aa_rounded_rect(
+            self._review_bar_rect.size,
+            dock_r,
+            REV_DOCK_BG + (255,),
+            REV_BTN_BORDER + (255,),
+            1,
+        )
+        self.screen.blit(dock_surf, self._review_bar_rect.topleft)
+
+        seg_r = max(5, round(7 * self._scale))
+        icon_sz = max(14, round(16.5 * self._scale))
 
         for key, button in self._review_buttons.items():
             enabled = enabled_map[key]
             rect = button.base_rect
-            press_y = round(button._pressed_t) if enabled else 0
-            draw_rect = rect.move(0, press_y)
-
-            # Soft diffused warm drop shadow (no thick black outline)
-            if enabled:
-                sh = draw_rect.move(0, max(2, round(2 * self._scale)))
-                pygame.draw.rect(self.screen, (22, 21, 19), sh, border_radius=radius)
-
-            # Warm charcoal layered fill with smooth hover
             if not enabled:
-                fill_col = REV_BTN_DISABLED
-                border_col = (52, 50, 48)
+                icon_col = REV_ICON_DISABLED
             else:
                 fill_col = _lerp_tc_rgb(REV_BTN_BG, REV_BTN_HOVER, button._hover_t)
-                border_col = _lerp_tc_rgb(
-                    REV_BTN_BORDER, (96, 93, 88), button._hover_t
-                )
+                if button._pressed_t > 0.0:
+                    fill_col = _lerp_tc_rgb(
+                        fill_col, REV_BTN_PRESSED, min(1.0, button._pressed_t)
+                    )
+                seg_surf = self._get_aa_rounded_rect(rect.size, seg_r, fill_col + (255,))
+                self.screen.blit(seg_surf, rect.topleft)
+                icon_col = _lerp_tc_rgb(REV_ICON_ENABLED, REV_ICON_HOVER, button._hover_t)
 
-            pygame.draw.rect(self.screen, fill_col, draw_rect, border_radius=radius)
-            if enabled and draw_rect.width > radius * 2 + 2:
-                spec_col = _lerp_tc_rgb(
-                    REV_BTN_SPECULAR, (88, 85, 80), button._hover_t
-                )
-                pygame.draw.line(
-                    self.screen,
-                    spec_col,
-                    (draw_rect.left + radius, draw_rect.top + 1),
-                    (draw_rect.right - radius, draw_rect.top + 1),
-                    width=1,
-                )
-            pygame.draw.rect(
-                self.screen,
-                border_col,
-                draw_rect,
-                width=1,
-                border_radius=radius,
-            )
-
-            icon_col = REV_TEXT_PRIMARY if enabled else REV_ICON_DISABLED
             icon_surf = self._get_review_nav_icon(key, icon_sz, icon_col)
-            self.screen.blit(icon_surf, icon_surf.get_rect(center=draw_rect.center))
+            self.screen.blit(icon_surf, icon_surf.get_rect(center=rect.center))
 
     def _get_review_nav_icon(
         self,
@@ -4558,19 +4843,20 @@ class GameScreen(BaseScreen):
         size: int,
         color: tuple[int, int, int],
     ) -> pygame.Surface:
-        """Render and cache a crisp 2x-supersampled modern review navigation icon."""
+        """Render and cache a crisp 4x-supersampled symmetrically centered review icon."""
         cache_key = (kind, size, color)
         cached = self._review_icon_cache.get(cache_key)
         if cached is not None:
             return cached
 
-        hi = max(32, size * 2)
+        hi = max(48, size * 4)
         surf = pygame.Surface((hi, hi), pygame.SRCALPHA)
         cx, cy = hi // 2, hi // 2
-        stroke = max(4, round(hi * 0.13))
+        stroke = max(4, round(hi * 0.105))
         cap_r = max(2, stroke // 2)
-        h = int(hi * 0.34)
-        w = int(hi * 0.24)
+        h = int(hi * 0.30)
+        w = int(hi * 0.22)
+        gap = int(hi * 0.10)
 
         def draw_rounded_chevron(tip_x: int, back_x: int) -> None:
             pts = ((back_x, cy - h), (tip_x, cy), (back_x, cy + h))
@@ -4579,23 +4865,27 @@ class GameScreen(BaseScreen):
                 pygame.draw.circle(surf, color, (px, py), cap_r)
 
         if kind == "prev":
-            draw_rounded_chevron(cx - w // 2, cx + w)
+            draw_rounded_chevron(cx - w // 2, cx + w - w // 2)
         elif kind == "next":
-            draw_rounded_chevron(cx + w // 2, cx - w)
+            draw_rounded_chevron(cx + w // 2, cx - w + w // 2)
         elif kind == "first":
-            bar_x = cx - int(hi * 0.26)
+            span = gap + w
+            bar_x = cx - span // 2
             pygame.draw.line(surf, color, (bar_x, cy - h), (bar_x, cy + h), stroke)
             pygame.draw.circle(surf, color, (bar_x, cy - h), cap_r)
             pygame.draw.circle(surf, color, (bar_x, cy + h), cap_r)
-            draw_rounded_chevron(bar_x + int(hi * 0.16), bar_x + int(hi * 0.44))
+            draw_rounded_chevron(bar_x + gap, bar_x + span)
         elif kind == "last":
-            bar_x = cx + int(hi * 0.26)
+            span = gap + w
+            bar_x = cx + span // 2
             pygame.draw.line(surf, color, (bar_x, cy - h), (bar_x, cy + h), stroke)
             pygame.draw.circle(surf, color, (bar_x, cy - h), cap_r)
             pygame.draw.circle(surf, color, (bar_x, cy + h), cap_r)
-            draw_rounded_chevron(bar_x - int(hi * 0.16), bar_x - int(hi * 0.44))
+            draw_rounded_chevron(bar_x - gap, bar_x - span)
 
         final = pygame.transform.smoothscale(surf, (size, size))
+        if len(self._review_icon_cache) >= 96:
+            self._review_icon_cache.pop(next(iter(self._review_icon_cache)))
         self._review_icon_cache[cache_key] = final
         return final
 
@@ -5296,6 +5586,93 @@ class GameScreen(BaseScreen):
                     target.blit(icon, icon.get_rect(center=btn.base_rect.center))
                 btn.base_rect = orig
 
+    def _create_confirm_popover_surfaces(
+        self, size: tuple[int, int]
+    ) -> tuple[pygame.Surface, pygame.Surface, pygame.Surface]:
+        """Pre-render layered shadow, warm gradient card, and reusable canvas for confirm popovers."""
+        w, h = size
+        rad = self._resign_confirm_radius
+        shadow_pad = 16
+        shadow = pygame.Surface((w + shadow_pad * 2, h + shadow_pad * 2), pygame.SRCALPHA)
+        for spread, alpha, dy in ((12, 18, 6), (7, 30, 4), (3, 46, 2), (1, 64, 1)):
+            pygame.draw.rect(
+                shadow,
+                (10, 9, 8, alpha),
+                (
+                    shadow_pad - spread,
+                    shadow_pad - spread + dy,
+                    w + spread * 2,
+                    h + spread * 2,
+                ),
+                border_radius=rad + spread,
+            )
+
+        card_bg = pygame.Surface((w, h), pygame.SRCALPHA)
+        for y in range(h):
+            t = y / max(1, h - 1)
+            col = _lerp_tc_rgb(RESIGN_CONFIRM_BG_TOP, RESIGN_CONFIRM_BG_BOT, t)
+            pygame.draw.line(card_bg, (*col, 252), (0, y), (w - 1, y))
+        mask = pygame.Surface((w, h), pygame.SRCALPHA)
+        pygame.draw.rect(mask, (255, 255, 255, 255), (0, 0, w, h), border_radius=rad)
+        card_bg.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+        if w > rad * 2 + 4:
+            pygame.draw.line(
+                card_bg, RESIGN_CONFIRM_SPECULAR, (rad, 1), (w - rad, 1), width=1
+            )
+        pygame.draw.rect(
+            card_bg,
+            RESIGN_CONFIRM_BORDER,
+            (0, 0, w, h),
+            width=1,
+            border_radius=rad,
+        )
+        canvas = pygame.Surface((w, h), pygame.SRCALPHA)
+        return shadow, card_bg, canvas
+
+    def _make_confirm_popover_buttons(
+        self,
+        card_rect: pygame.Rect,
+        pad_x: int,
+        pad_y: int,
+        inner_w: int,
+        btn_gap: int,
+        btn_h: int,
+        confirm_label: str,
+    ) -> tuple[Button, Button]:
+        """Build equal-split Cancel and Danger Confirm buttons for a confirmation popover."""
+        btn_w = (inner_w - btn_gap) // 2
+        btn_y = card_rect.bottom - pad_y - btn_h
+        cancel_rect = pygame.Rect(card_rect.left + pad_x, btn_y, btn_w, btn_h)
+        confirm_rect = pygame.Rect(
+            cancel_rect.right + btn_gap, btn_y, inner_w - btn_w - btn_gap, btn_h
+        )
+        cancel_btn = Button(
+            cancel_rect,
+            "Cancel",
+            self._font_resign_btn,
+            color=RESIGN_CANCEL_TOP,
+            hover_color=RESIGN_CANCEL_HOVER_TOP,
+            text_color=RESIGN_CANCEL_TEXT,
+            border_radius=self._resign_confirm_btn_radius,
+            border_color=RESIGN_CANCEL_BORDER,
+            border_width=1,
+            press_feedback=True,
+        )
+        confirm_btn = Button(
+            confirm_rect,
+            confirm_label,
+            self._font_resign_btn,
+            color=RESIGN_DANGER_TOP,
+            hover_color=RESIGN_DANGER_HOVER_TOP,
+            text_color=RESIGN_DANGER_TEXT,
+            border_radius=self._resign_confirm_btn_radius,
+            accent=True,
+            border_color=RESIGN_DANGER_BORDER,
+            border_width=1,
+            press_feedback=True,
+        )
+        return cancel_btn, confirm_btn
+
     def _build_resign_confirm_layout(self) -> None:
         """Compute responsive Chess.com-style Resign Confirmation popover geometry & surfaces."""
         margin = max(8, round(10 * self._scale))
@@ -5334,80 +5711,53 @@ class GameScreen(BaseScreen):
         self._resign_confirm_radius = max(10, round(12 * self._scale))
         self._resign_confirm_btn_radius = max(7, round(9 * self._scale))
 
-        btn_w = (inner_w - btn_gap) // 2
-        btn_y = card_rect.bottom - pad_y - btn_h
-        cancel_rect = pygame.Rect(card_rect.left + pad_x, btn_y, btn_w, btn_h)
-        confirm_rect = pygame.Rect(
-            cancel_rect.right + btn_gap, btn_y, inner_w - btn_w - btn_gap, btn_h
+        self._btn_resign_cancel, self._btn_resign_confirm = self._make_confirm_popover_buttons(
+            card_rect, pad_x, pad_y, inner_w, btn_gap, btn_h, "Resign"
         )
-        self._btn_resign_cancel = Button(
-            cancel_rect,
-            "Cancel",
-            self._font_resign_btn,
-            color=RESIGN_CANCEL_TOP,
-            hover_color=RESIGN_CANCEL_HOVER_TOP,
-            text_color=RESIGN_CANCEL_TEXT,
-            border_radius=self._resign_confirm_btn_radius,
-            border_color=RESIGN_CANCEL_BORDER,
-            border_width=1,
-            press_feedback=True,
-        )
-        self._btn_resign_confirm = Button(
-            confirm_rect,
-            "Resign",
-            self._font_resign_btn,
-            color=RESIGN_DANGER_TOP,
-            hover_color=RESIGN_DANGER_HOVER_TOP,
-            text_color=RESIGN_DANGER_TEXT,
-            border_radius=self._resign_confirm_btn_radius,
-            accent=True,
-            border_color=RESIGN_DANGER_BORDER,
-            border_width=1,
-            press_feedback=True,
-        )
+        (
+            self._resign_confirm_shadow,
+            self._resign_confirm_card_bg,
+            self._resign_confirm_canvas,
+        ) = self._create_confirm_popover_surfaces(card_rect.size)
 
-        # Pre-render soft layered elevation shadow and warm dark gradient card once
-        w, h = card_rect.size
-        shadow_pad = 16
-        shadow = pygame.Surface((w + shadow_pad * 2, h + shadow_pad * 2), pygame.SRCALPHA)
-        for spread, alpha, dy in ((12, 18, 6), (7, 30, 4), (3, 46, 2), (1, 64, 1)):
-            pygame.draw.rect(
-                shadow,
-                (10, 9, 8, alpha),
-                (
-                    shadow_pad - spread,
-                    shadow_pad - spread + dy,
-                    w + spread * 2,
-                    h + spread * 2,
-                ),
-                border_radius=self._resign_confirm_radius + spread,
-            )
-        self._resign_confirm_shadow = shadow
+    def _build_restart_confirm_layout(self) -> None:
+        """Compute responsive Restart Confirmation popover anchored beneath the hamburger menu."""
+        margin = max(8, round(10 * self._scale))
+        anchor = self._btn_resign.base_rect
+        max_w = max(210, self.width - margin * 2)
+        card_w = min(max_w, max(250, anchor.width))
 
-        card_bg = pygame.Surface((w, h), pygame.SRCALPHA)
-        for y in range(h):
-            t = y / max(1, h - 1)
-            col = _lerp_tc_rgb(RESIGN_CONFIRM_BG_TOP, RESIGN_CONFIRM_BG_BOT, t)
-            pygame.draw.line(card_bg, (*col, 252), (0, y), (w - 1, y))
-        mask = pygame.Surface((w, h), pygame.SRCALPHA)
-        pygame.draw.rect(
-            mask, (255, 255, 255, 255), (0, 0, w, h), border_radius=self._resign_confirm_radius
+        pad_x = self._resign_confirm_pad_x
+        pad_y = self._resign_confirm_pad_y
+        text_btn_gap = max(12, round(16 * self._scale))
+        btn_gap = max(8, round(11 * self._scale))
+        btn_h = max(36, round(42 * self._scale))
+        inner_w = max(120, card_w - pad_x * 2)
+
+        title_lines = self._get_wrapped_lines(
+            "Are you sure you want to restart?",
+            self._font_resign_title,
+            RESIGN_CONFIRM_TEXT,
+            inner_w,
         )
-        card_bg.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
-        rad = self._resign_confirm_radius
-        if w > rad * 2 + 4:
-            pygame.draw.line(
-                card_bg, RESIGN_CONFIRM_SPECULAR, (rad, 1), (w - rad, 1), width=1
-            )
-        pygame.draw.rect(
-            card_bg,
-            RESIGN_CONFIRM_BORDER,
-            (0, 0, w, h),
-            width=1,
-            border_radius=rad,
+        title_h = len(title_lines) * self._font_resign_title.get_linesize()
+        card_h = pad_y + title_h + text_btn_gap + btn_h + pad_y
+
+        gap_below = max(8, round(10 * self._scale))
+        card_rect = pygame.Rect(0, 0, card_w, card_h)
+        card_rect.midtop = (anchor.centerx, self._menu.toggle_rect.bottom + gap_below)
+        card_rect.clamp_ip(
+            pygame.Rect(margin, margin, self.width - margin * 2, self.height - margin * 2)
         )
-        self._resign_confirm_card_bg = card_bg
-        self._resign_confirm_canvas = pygame.Surface((w, h), pygame.SRCALPHA)
+        self._restart_confirm_rect = card_rect
+        self._btn_restart_cancel, self._btn_restart_confirm = self._make_confirm_popover_buttons(
+            card_rect, pad_x, pad_y, inner_w, btn_gap, btn_h, "Restart"
+        )
+        (
+            self._restart_confirm_shadow,
+            self._restart_confirm_card_bg,
+            self._restart_confirm_canvas,
+        ) = self._create_confirm_popover_surfaces(card_rect.size)
 
     def _draw_resign_confirm_button(
         self,
@@ -5419,7 +5769,7 @@ class GameScreen(BaseScreen):
         ox: int,
         oy: int,
     ) -> None:
-        """Render a crisp modern gradient & beveled action button inside the resign popover."""
+        """Render a crisp modern gradient & beveled action button inside a confirmation popover."""
         press_y = round(button._pressed_t) if button.press_feedback else 0
         rect = button.base_rect.move(-ox, -oy + press_y)
         rad = self._resign_confirm_btn_radius
@@ -5484,26 +5834,32 @@ class GameScreen(BaseScreen):
         text_surf = self._get_cached_text(self._font_resign_btn, label, text_col)
         target.blit(text_surf, text_surf.get_rect(center=rect.center))
 
-    def _draw_resign_confirm_popover(self) -> None:
-        """Draw the floating Chess.com-style 'Are you sure you want to resign?' popover."""
-        r = self._resign_confirm_rect
-        raw_t = (
-            self._resign_confirm_anim
-            if (self._resign_confirm_anim > 0.01 or not self._show_resign_confirm)
-            else 1.0
-        )
+    def _render_confirm_popover(
+        self,
+        r: pygame.Rect,
+        anim: float,
+        is_open: bool,
+        title: str,
+        confirm_label: str,
+        cancel_btn: Button,
+        confirm_btn: Button,
+        shadow: pygame.Surface,
+        card_bg: pygame.Surface,
+        canvas: pygame.Surface,
+        slide_dir: int,
+    ) -> None:
+        """Render a floating confirmation popover with crisp entrance scale & slide."""
+        raw_t = anim if (anim > 0.01 or not is_open) else 1.0
         if raw_t <= 0.01:
             return
         eased = ease_progress(raw_t, "ease_out_cubic")
 
-        # Render full popover onto its local canvas so entrance fade/scale is crisp
-        canvas = self._resign_confirm_canvas
         canvas.fill((0, 0, 0, 0))
-        canvas.blit(self._resign_confirm_card_bg, (0, 0))
+        canvas.blit(card_bg, (0, 0))
 
         inner_w = max(80, r.width - self._resign_confirm_pad_x * 2)
         title_lines = self._get_wrapped_lines(
-            "Are you sure you want to resign?",
+            title,
             self._font_resign_title,
             RESIGN_CONFIRM_TEXT,
             inner_w,
@@ -5518,32 +5874,19 @@ class GameScreen(BaseScreen):
             )
 
         self._draw_resign_confirm_button(
-            canvas,
-            self._btn_resign_cancel,
-            "Cancel",
-            is_danger=False,
-            ox=r.left,
-            oy=r.top,
+            canvas, cancel_btn, "Cancel", is_danger=False, ox=r.left, oy=r.top
         )
         self._draw_resign_confirm_button(
-            canvas,
-            self._btn_resign_confirm,
-            "Resign",
-            is_danger=True,
-            ox=r.left,
-            oy=r.top,
+            canvas, confirm_btn, confirm_label, is_danger=True, ox=r.left, oy=r.top
         )
 
         if eased >= 0.999:
-            self._resign_confirm_shadow.set_alpha(255)
-            self.screen.blit(
-                self._resign_confirm_shadow,
-                self._resign_confirm_shadow.get_rect(center=r.center),
-            )
+            shadow.set_alpha(255)
+            self.screen.blit(shadow, shadow.get_rect(center=r.center))
             self.screen.blit(canvas, r.topleft)
             return
 
-        slide_y = round(RESIGN_CONFIRM_SLIDE_PX * (1.0 - eased) * self._scale)
+        slide_y = round(RESIGN_CONFIRM_SLIDE_PX * (1.0 - eased) * self._scale) * slide_dir
         scale_f = RESIGN_CONFIRM_SCALE_START + (1.0 - RESIGN_CONFIRM_SCALE_START) * eased
         sw = max(2, round(r.width * scale_f))
         sh = max(2, round(r.height * scale_f))
@@ -5551,11 +5894,43 @@ class GameScreen(BaseScreen):
         alpha = max(0, min(255, round(255 * eased)))
         scaled.set_alpha(alpha)
 
-        shadow_copy = self._resign_confirm_shadow.copy()
+        shadow_copy = shadow.copy()
         shadow_copy.set_alpha(alpha)
         dest_center = (r.centerx, r.centery + slide_y)
         self.screen.blit(shadow_copy, shadow_copy.get_rect(center=dest_center))
         self.screen.blit(scaled, scaled.get_rect(center=dest_center))
+
+    def _draw_resign_confirm_popover(self) -> None:
+        """Draw the floating Chess.com-style 'Are you sure you want to resign?' popover."""
+        self._render_confirm_popover(
+            self._resign_confirm_rect,
+            self._resign_confirm_anim,
+            self._show_resign_confirm,
+            "Are you sure you want to resign?",
+            "Resign",
+            self._btn_resign_cancel,
+            self._btn_resign_confirm,
+            self._resign_confirm_shadow,
+            self._resign_confirm_card_bg,
+            self._resign_confirm_canvas,
+            slide_dir=1,
+        )
+
+    def _draw_restart_confirm_popover(self) -> None:
+        """Draw the floating 'Are you sure you want to restart?' popover."""
+        self._render_confirm_popover(
+            self._restart_confirm_rect,
+            self._restart_confirm_anim,
+            self._show_restart_confirm,
+            "Are you sure you want to restart?",
+            "Restart",
+            self._btn_restart_cancel,
+            self._btn_restart_confirm,
+            self._restart_confirm_shadow,
+            self._restart_confirm_card_bg,
+            self._restart_confirm_canvas,
+            slide_dir=-1,
+        )
 
     def _draw_endgame_popup(self) -> None:
         t = self.popup_entrance_progress

@@ -2,8 +2,7 @@
 """PyInstaller ONEDIR specification for ChessIQ ("Chess Ken").
 
 Builds:
-  - ChessKen.exe      : Windowed (no console) main application
-  - ChessKen-diag.exe : Console-enabled diagnostic launcher sharing _internal/
+  - ChessKen.exe : Single windowed (no console) application executable
 
 Strict rules enforced here:
   - UPX compression OFF for all binaries/EXE/COLLECT (never recompress stockfish.exe)
@@ -264,29 +263,8 @@ exe_windowed = EXE(
     version=_make_version_info("ChessKen.exe", "Chess Ken — Personalized Chess Bot Game"),
 )
 
-exe_diag = EXE(
-    pyz,
-    a.scripts,
-    [],
-    exclude_binaries=True,
-    name="ChessKen-diag",
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=False,
-    console=True,
-    disable_windowed_traceback=False,
-    argv_emulation=False,
-    target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
-    icon=icon_ico,
-    version=_make_version_info("ChessKen-diag.exe", "Chess Ken — Console Diagnostic Launcher"),
-)
-
 coll = COLLECT(
     exe_windowed,
-    exe_diag,
     a.binaries,
     a.datas,
     strip=False,

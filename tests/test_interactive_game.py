@@ -303,6 +303,18 @@ def test_stale_bot_result_discarded_after_restart():
     assert len(worker.requests) == 1
 
     screen._handle_menu_action("restart")
+    assert screen.is_restart_confirm_open is True
+    assert len(worker.requests) == 1
+    screen.handle_events(
+        [
+            pygame.event.Event(
+                pygame.MOUSEBUTTONDOWN,
+                button=1,
+                pos=screen._btn_restart_confirm.base_rect.center,
+            )
+        ]
+    )
+    assert screen.is_restart_confirm_open is False
     screen.update(1 / 60)
     assert len(worker.requests) == 2  # new search for the fresh game
 
@@ -1244,7 +1256,7 @@ def test_hamburger_menu_actions_after_game_over():
     assert screen._menu.is_open is True
     screen.draw()
 
-    # Clicking Restart starts a fresh game and restores active match actions
+    # Clicking Restart opens confirmation popover; confirming starts a fresh game and restores active match actions
     restart_btn = dict(screen._menu._items)["restart"]
     screen.handle_events(
         [
@@ -1253,6 +1265,18 @@ def test_hamburger_menu_actions_after_game_over():
             )
         ]
     )
+    assert screen.is_restart_confirm_open is True
+    assert screen._game.is_game_over
+    screen.handle_events(
+        [
+            pygame.event.Event(
+                pygame.MOUSEBUTTONDOWN,
+                button=1,
+                pos=screen._btn_restart_confirm.base_rect.center,
+            )
+        ]
+    )
+    assert screen.is_restart_confirm_open is False
     assert not screen._game.is_game_over
     assert "resign" in screen._menu.actions
     assert "offer_draw" in screen._menu.actions
@@ -3242,6 +3266,152 @@ def test_judge_ignores_forced_recaptures_and_confirms_borderline_verdicts():
     screen.close()
 
 
+def test_restart_confirmation_popover():
+    """Restart menu action opens 'Are you sure you want to restart?' before resetting."""
+    # 1. Active match flow: Cancel / Esc / outside click / Enter keep game alive; Restart confirms
+    screen, _ = _game_screen("White")
+    assert screen._apply_player_move(chess.E2, chess.E4, None) is True
+    _finish_animation(screen)
+    gen_before = screen._match_generation
+    assert len(screen._game.move_history) == 1
+
+    screen.handle_events(
+        [pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=screen._menu.toggle_rect.center)]
+    )
+    assert screen._menu.is_open is True
+    restart_btn = dict(screen._menu._items)["restart"]
+    screen.handle_events(
+        [pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=restart_btn.base_rect.center)]
+    )
+    assert screen.is_restart_confirm_open is True
+    assert screen.captures_escape() is True
+    assert screen._match_generation == gen_before
+    assert len(screen._game.move_history) == 1
+    for _ in range(15):
+        screen.update(1 / 60.0)
+    screen.draw()
+
+    card = screen._restart_confirm_rect
+    assert card.contains(screen._btn_restart_cancel.base_rect)
+    assert card.contains(screen._btn_restart_confirm.base_rect)
+    assert screen._btn_restart_cancel.base_rect.right < screen._btn_restart_confirm.base_rect.left
+
+    # Pressing Enter must NOT confirm a destructive restart
+    screen.handle_events([pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN)])
+    assert screen.is_restart_confirm_open is True
+    assert len(screen._game.move_history) == 1
+
+    # Clicking Cancel dismisses without restarting
+    screen.handle_events(
+        [
+            pygame.event.Event(
+                pygame.MOUSEBUTTONDOWN, button=1, pos=screen._btn_restart_cancel.base_rect.center
+            )
+        ]
+    )
+    assert screen.is_restart_confirm_open is False
+    assert screen._match_generation == gen_before
+    assert len(screen._game.move_history) == 1
+
+    # Pressing Esc dismisses without restarting
+    screen._open_restart_confirm()
+    assert screen.is_restart_confirm_open is True
+    screen.handle_events([pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE)])
+    assert screen.is_restart_confirm_open is False
+    assert len(screen._game.move_history) == 1
+
+    # Clicking outside dismisses without restarting
+    screen._open_restart_confirm()
+    assert screen.is_restart_confirm_open is True
+    screen.handle_events(
+        [pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(20, 20))]
+    )
+    assert screen.is_restart_confirm_open is False
+    assert len(screen._game.move_history) == 1
+
+    # Confirming Restart resets the match cleanly
+    screen._open_restart_confirm()
+    assert screen.is_restart_confirm_open is True
+    screen.handle_events(
+        [
+            pygame.event.Event(
+                pygame.MOUSEBUTTONDOWN, button=1, pos=screen._btn_restart_confirm.base_rect.center
+            )
+        ]
+    )
+    assert screen.is_restart_confirm_open is False
+    assert screen._match_generation > gen_before
+    assert screen._game.san_moves == []
+
+    # 2. Works even when Game Over popup is open (Cancel preserves endgame state/modal)
+    screen._resign()
+    assert screen._game.is_game_over
+    assert screen._show_endgame_popup is True
+    screen._menu.toggle()
+    restart_btn2 = dict(screen._menu._items)["restart"]
+    screen.handle_events(
+        [pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=restart_btn2.base_rect.center)]
+    )
+    assert screen.is_restart_confirm_open is True
+    screen.draw()
+    screen.handle_events(
+        [
+            pygame.event.Event(
+                pygame.MOUSEBUTTONDOWN, button=1, pos=screen._btn_restart_cancel.base_rect.center
+            )
+        ]
+    )
+    assert screen.is_restart_confirm_open is False
+    assert screen._game.is_game_over
+    assert screen._show_endgame_popup is True
+
+    screen._open_restart_confirm()
+    screen.handle_events(
+        [
+            pygame.event.Event(
+                pygame.MOUSEBUTTONDOWN, button=1, pos=screen._btn_restart_confirm.base_rect.center
+            )
+        ]
+    )
+    assert screen.is_restart_confirm_open is False
+    assert not screen._game.is_game_over
+    screen.close()
+
+    # 3. Pre-match setup screen + viewport bounds across mobile, laptop, desktop
+    for res in ((480, 800), (1280, 720), (1920, 1080)):
+        surf = pygame.display.set_mode(res)
+        gs = GameScreen(surf, _OPPONENT)
+        assert gs._game_started is False
+        gs.handle_events(
+            [pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=gs._menu.toggle_rect.center)]
+        )
+        rbtn = dict(gs._menu._items)["restart"]
+        gs.handle_events(
+            [pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=rbtn.base_rect.center)]
+        )
+        assert gs.is_restart_confirm_open is True
+        assert gs.captures_escape() is True
+        gs.update(0.25)
+        r = gs._restart_confirm_rect
+        assert 0 <= r.left and r.right <= res[0], f"Horizontal overflow at {res}: {r}"
+        assert 0 <= r.top and r.bottom <= res[1], f"Vertical overflow at {res}: {r}"
+        assert r.contains(gs._btn_restart_cancel.base_rect)
+        assert r.contains(gs._btn_restart_confirm.base_rect)
+        assert gs._btn_restart_cancel.base_rect.right < gs._btn_restart_confirm.base_rect.left
+        gs.draw()
+        # Confirming in setup mode stays in setup mode cleanly
+        gs.handle_events(
+            [
+                pygame.event.Event(
+                    pygame.MOUSEBUTTONDOWN, button=1, pos=gs._btn_restart_confirm.base_rect.center
+                )
+            ]
+        )
+        assert gs.is_restart_confirm_open is False
+        assert gs._game_started is False
+        gs.close()
+
+
 if __name__ == "__main__":
     test_orientation_round_trip()
     test_orientation_corners_and_off_board()
@@ -3287,6 +3457,7 @@ if __name__ == "__main__":
     test_judge_ignores_forced_recaptures_and_confirms_borderline_verdicts()
     test_hamburger_toggle_does_not_overlap_profile_bubble()
     test_hamburger_menu_actions_after_game_over()
+    test_restart_confirmation_popover()
     test_move_review_arrow_keys_click_and_nav_bar()
     test_match_clock_countdown_increment_and_flag_fall()
     print("ALL INTERACTIVE GAME TESTS PASSED!")
