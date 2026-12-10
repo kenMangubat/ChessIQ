@@ -393,3 +393,52 @@ def test_selfcheck_verifies_all_resolved_voice_clips(capsys) -> None:
     out = capsys.readouterr().out
     assert rc == 0
     assert f"Voice clips:  OK ({expected_mappings}/{expected_mappings} resolved)" in out
+
+
+def test_independent_audio_channels_and_low_time_tick() -> None:
+    """Split music, SFX, and voice volume setters update each channel independently."""
+    from others.config import VOICE_DIR
+
+    fake_channel = MagicMock()
+    sfx_channel = MagicMock()
+    fake_sound = MagicMock()
+    fake_sound.play.return_value = sfx_channel
+
+    with patch("pygame.mixer.get_init", return_value=(44100, -16, 2)), patch(
+        "pygame.mixer.get_num_channels", return_value=8
+    ), patch("pygame.mixer.set_reserved"), patch(
+        "pygame.mixer.Channel", return_value=fake_channel
+    ), patch("pygame.mixer.Sound", return_value=fake_sound), patch(
+        "pygame.mixer.music.set_volume"
+    ) as mock_music_vol:
+        sm = SoundManager(
+            SOUNDS_DIR,
+            sfx_volume=0.8,
+            music_volume=0.25,
+            voice_volume=0.6,
+            voice_dir=VOICE_DIR,
+        )
+        assert abs(sm.sfx_volume - 0.8) < 1e-6
+        assert abs(sm.music_volume - 0.25) < 1e-6
+        assert abs(sm.voice_volume - 0.6) < 1e-6
+
+        sm.set_music_volume(0.15)
+        assert abs(sm.music_volume - 0.15) < 1e-6
+        assert abs(sm.sfx_volume - 0.8) < 1e-6
+        assert abs(sm.voice_volume - 0.6) < 1e-6
+        assert abs(mock_music_vol.call_args[0][0] - 0.15) < 1e-6
+
+        # Setting voice to 0 blocks voice playback and stops channel without blocking SFX
+        sm.set_voice_volume(0.0)
+        assert sm.voice_volume == 0.0
+        fake_channel.stop.assert_called()
+        assert sm.play_voice("sick_ken", "greeting") is False
+        assert sm.play("move_self") is True
+
+        # Low-time tick reuses preloaded clip at reduced channel gain and stops when sfx is 0
+        assert sm.play_low_time_tick() is True
+        sfx_channel.set_volume.assert_called_with(0.5)
+        sm.set_sfx_volume(0.0)
+        assert sm.play("move_self") is False
+        assert sm.play_low_time_tick() is False
+

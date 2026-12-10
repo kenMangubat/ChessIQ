@@ -9,6 +9,7 @@ from ui.button import Button
 
 _ACTIONS = (
     ("Resume", "resume"),
+    ("Settings", "settings"),
     ("Restart", "restart"),
     ("Quit", "opponent_select"),
 )
@@ -16,7 +17,7 @@ _ACTION_ICON_FILES: dict[str, str] = {
     "resign": "resign.png",
     "restart": "restart.jpg",
 }
-_MENU_TEXT_COLOR = (235, 239, 244)
+_MENU_TEXT_COLOR = (232, 227, 219)
 _MENU_ANIM_DURATION: float = 0.16
 _MENU_SLIDE_PX: float = 8.0
 _TOGGLE_MARGIN = 22
@@ -28,13 +29,15 @@ _MIN_TOGGLE_TOP = 8
 # Pre-match setup menu (before a game has started): hide Resign, Offer Draw, and Quit.
 SETUP_ACTIONS = (
     ("Resume", "resume"),
+    ("Settings", "settings"),
     ("Restart", "restart"),
     ("Exit", "dashboard"),
 )
 
-# In-match menu: Resume, Resign, Offer Draw, Restart, and Exit to dashboard.
+# In-match menu: Resume, Settings, Resign, Offer Draw, Restart, and Exit to dashboard.
 MATCH_ACTIONS = (
     ("Resume", "resume"),
+    ("Settings", "settings"),
     ("Resign", "resign"),
     ("Offer Draw", "offer_draw"),
     ("Restart", "restart"),
@@ -130,8 +133,11 @@ class HamburgerMenu:
             toggle_rect,
             "",
             self._font,
-            color=(37, 44, 54),
-            hover_color=(52, 62, 74),
+            color=(54, 51, 47),
+            hover_color=(69, 65, 60),
+            border_color=(82, 78, 72),
+            border_width=1,
+            shadow_color=(20, 19, 17),
             border_radius=max(8, int(10 * scale)),
         )
 
@@ -199,9 +205,12 @@ class HamburgerMenu:
                         rect,
                         "" if icon_surf is not None else label,
                         self._menu_font,
-                        color=(37, 44, 54),
-                        hover_color=(52, 62, 74),
+                        color=(51, 49, 45),
+                        hover_color=(67, 63, 58),
                         text_color=_MENU_TEXT_COLOR,
+                        border_color=(69, 65, 60),
+                        border_width=1,
+                        shadow_color=(20, 19, 17),
                         border_radius=max(6, int(8 * scale)),
                     ),
                 )
@@ -259,7 +268,7 @@ class HamburgerMenu:
             y = rect.centery + offset * max(5, int(7 * self._scale))
             pygame.draw.line(
                 surface,
-                (235, 239, 244),
+                _MENU_TEXT_COLOR,
                 (center_x - line_length // 2, y),
                 (center_x + line_length // 2, y),
                 line_width,
@@ -285,15 +294,15 @@ class HamburgerMenu:
         panel_rect = self._panel.move(-ox, -oy)
         pygame.draw.rect(
             target,
-            (24, 28, 36),
+            (38, 36, 33),
             panel_rect,
             border_radius=max(8, int(12 * self._scale)),
         )
         pygame.draw.rect(
             target,
-            (48, 57, 69),
+            (72, 68, 62),
             panel_rect,
-            width=max(1, int(2 * self._scale)),
+            width=max(1, int(1.5 * self._scale)),
             border_radius=max(8, int(12 * self._scale)),
         )
         icon_gap = max(6, int(8 * self._scale))

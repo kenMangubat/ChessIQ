@@ -96,6 +96,9 @@ class SoundManager:
         sounds_dir: Path | None = None,
         *,
         volume: float = 0.7,
+        sfx_volume: float | None = None,
+        music_volume: float | None = None,
+        voice_volume: float | None = None,
         muted: bool = False,
         music_path: Path | None = None,
         music_volume_ratio: float = DEFAULT_MUSIC_VOLUME_RATIO,
@@ -106,6 +109,17 @@ class SoundManager:
         self._music_path: Path = music_path if music_path is not None else BG_MUSIC_PATH
         self._volume: float = self._clamp_volume(volume)
         self._music_volume_ratio: float = self._clamp_volume(music_volume_ratio)
+        self._sfx_volume: float = (
+            self._clamp_volume(sfx_volume) if sfx_volume is not None else self._volume
+        )
+        self._voice_volume: float = (
+            self._clamp_volume(voice_volume) if voice_volume is not None else self._volume
+        )
+        self._music_volume: float = (
+            self._clamp_volume(music_volume)
+            if music_volume is not None
+            else self._clamp_volume(self._volume * self._music_volume_ratio)
+        )
         self._muted: bool = bool(muted)
         self._available: bool = False
         self._music_playing: bool = False
@@ -140,7 +154,7 @@ class SoundManager:
         for wav_path in sorted(self._sounds_dir.glob("*.wav")):
             try:
                 sound = pygame.mixer.Sound(str(wav_path))
-                sound.set_volume(self._volume)
+                sound.set_volume(self._sfx_volume)
                 self._sounds[wav_path.stem] = sound
             except pygame.error as exc:
                 logger.warning("Failed to load sound %s: %s", wav_path.name, exc)
@@ -152,8 +166,23 @@ class SoundManager:
 
     @property
     def volume(self) -> float:
-        """Current playback volume in [0.0, 1.0]."""
+        """Current master/SFX playback volume in [0.0, 1.0]."""
         return self._volume
+
+    @property
+    def sfx_volume(self) -> float:
+        """Current board/match sound-effects volume in [0.0, 1.0]."""
+        return self._sfx_volume
+
+    @property
+    def music_volume(self) -> float:
+        """Current background music volume in [0.0, 1.0]."""
+        return self._music_volume
+
+    @property
+    def voice_volume(self) -> float:
+        """Current bot voice-over volume in [0.0, 1.0]."""
+        return self._voice_volume
 
     @property
     def available(self) -> bool:
@@ -171,10 +200,10 @@ class SoundManager:
         return self._music_playing and not self._muted
 
     def _effective_music_volume(self) -> float:
-        """Return the active mixer.music volume respecting mute and balance ratio."""
+        """Return the active mixer.music volume respecting mute state."""
         if self._muted:
             return 0.0
-        return self._volume * self._music_volume_ratio
+        return self._music_volume
 
     def _sync_music_volume(self) -> None:
         """Apply current effective volume to pygame.mixer.music safely."""
@@ -229,7 +258,7 @@ class SoundManager:
                 pygame.mixer.set_num_channels(8)
             pygame.mixer.set_reserved(1)
             self._voice_channel = pygame.mixer.Channel(0)
-            self._voice_channel.set_volume(0.0 if self._muted else self._volume)
+            self._voice_channel.set_volume(0.0 if self._muted else self._voice_volume)
         except pygame.error as exc:
             logger.debug("Could not reserve dedicated voice channel (%s).", exc)
             self._voice_channel = None
@@ -251,7 +280,7 @@ class SoundManager:
             return self._voice_cache[path]
         try:
             sound = pygame.mixer.Sound(str(path))
-            sound.set_volume(self._volume)
+            sound.set_volume(self._voice_volume)
             self._voice_cache[path] = sound
             return sound
         except (pygame.error, OSError) as exc:
@@ -273,7 +302,7 @@ class SoundManager:
         Returns True if audio playback started, False if muted, mixer unavailable,
         or clip missing (silent graceful fallback with at most one warning per clip).
         """
-        if self._muted or self._volume <= 0.0 or not self._available:
+        if self._muted or self._voice_volume <= 0.0 or not self._available:
             return False
 
         voice_path = self.resolve_voice_path(bot_id, line_id, explicit_audio=explicit_audio)
@@ -292,10 +321,10 @@ class SoundManager:
             return False
 
         try:
-            sound.set_volume(self._volume)
+            sound.set_volume(self._voice_volume)
             if self._voice_channel is not None:
                 self._voice_channel.stop()
-                self._voice_channel.set_volume(self._volume)
+                self._voice_channel.set_volume(self._voice_volume)
                 self._voice_channel.play(sound)
                 return True
             ch = sound.play()
@@ -328,25 +357,54 @@ class SoundManager:
         except pygame.error:
             pass
 
-    def set_volume(self, volume: float) -> None:
-        """Set playback volume in [0.0, 1.0] for all pre-loaded clips, voice, and music."""
-        self._volume = self._clamp_volume(volume)
+    def _sync_sfx_volume(self) -> None:
+        """Apply current SFX volume to all pre-loaded sound cues safely."""
         for sound in self._sounds.values():
             try:
-                sound.set_volume(self._volume)
+                sound.set_volume(self._sfx_volume)
             except pygame.error:
                 pass
+
+    def _sync_voice_volume(self) -> None:
+        """Apply current voice volume to cached voice clips and the reserved channel."""
         for v_sound in self._voice_cache.values():
             if v_sound is not None:
                 try:
-                    v_sound.set_volume(self._volume)
+                    v_sound.set_volume(self._voice_volume)
                 except pygame.error:
                     pass
         if self._voice_channel is not None and self._available:
             try:
-                self._voice_channel.set_volume(0.0 if self._muted else self._volume)
+                self._voice_channel.set_volume(0.0 if self._muted else self._voice_volume)
             except pygame.error:
                 pass
+
+    def set_sfx_volume(self, volume: float) -> None:
+        """Set board and UI sound-effects volume independently in [0.0, 1.0]."""
+        self._sfx_volume = self._clamp_volume(volume)
+        self._volume = self._sfx_volume
+        self._sync_sfx_volume()
+
+    def set_music_volume(self, volume: float) -> None:
+        """Set background menu music volume independently in [0.0, 1.0]."""
+        self._music_volume = self._clamp_volume(volume)
+        self._sync_music_volume()
+
+    def set_voice_volume(self, volume: float) -> None:
+        """Set bot voice-over volume independently in [0.0, 1.0]."""
+        self._voice_volume = self._clamp_volume(volume)
+        if self._voice_volume <= 0.0:
+            self.stop_voice()
+        self._sync_voice_volume()
+
+    def set_volume(self, volume: float) -> None:
+        """Set legacy master playback volume in [0.0, 1.0] across SFX, voice, and music."""
+        self._volume = self._clamp_volume(volume)
+        self._sfx_volume = self._volume
+        self._voice_volume = self._volume
+        self._music_volume = self._clamp_volume(self._volume * self._music_volume_ratio)
+        self._sync_sfx_volume()
+        self._sync_voice_volume()
         self._sync_music_volume()
 
     def toggle_mute(self) -> bool:
@@ -356,7 +414,7 @@ class SoundManager:
             self.stop_voice()
         elif self._voice_channel is not None and self._available:
             try:
-                self._voice_channel.set_volume(self._volume)
+                self._voice_channel.set_volume(self._voice_volume)
             except pygame.error:
                 pass
         self._sync_music_volume()
@@ -365,15 +423,30 @@ class SoundManager:
     def play(self, name: str) -> bool:
         """Play a pre-loaded sound cue by name without blocking.
 
-        Returns True if playback started, False if muted, unavailable, or missing.
+        Returns True if playback started, False if muted, zero-volume, unavailable, or missing.
         """
-        if self._muted or not self._available:
+        if self._muted or self._sfx_volume <= 0.0 or not self._available:
             return False
         sound = self._sounds.get(name)
         if sound is None:
             return False
         try:
             sound.play()
+            return True
+        except pygame.error:
+            return False
+
+    def play_low_time_tick(self) -> bool:
+        """Play a subtle low-clock tick cue reusing an existing pre-loaded clip."""
+        if self._muted or self._sfx_volume <= 0.0 or not self._available:
+            return False
+        sound = self._sounds.get("move_self") or self._sounds.get("move_opponent")
+        if sound is None:
+            return False
+        try:
+            ch = sound.play()
+            if ch is not None:
+                ch.set_volume(0.5)
             return True
         except pygame.error:
             return False

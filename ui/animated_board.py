@@ -423,6 +423,9 @@ class AnimatedBoard:
         scale: float,
         theme: str = DEFAULT_THEME,
         square_scale: float = 0.115,
+        show_legal_moves: bool = True,
+        show_coordinates: bool = True,
+        auto_queen: bool = False,
     ) -> None:
         self._w = width
         self._h = height
@@ -430,6 +433,9 @@ class AnimatedBoard:
         self._square_scale = square_scale
         self._theme_name = theme if theme in BOARD_THEMES else DEFAULT_THEME
         self._theme = BOARD_THEMES[self._theme_name]
+        self._show_legal_moves: bool = bool(show_legal_moves)
+        self._show_coordinates: bool = bool(show_coordinates)
+        self._auto_queen: bool = bool(auto_queen)
 
         # orientation: False = White at the bottom, True = Black at the bottom
         self._flipped = False
@@ -591,6 +597,44 @@ class AnimatedBoard:
             self._board_surf = self._render_empty_board()
             self._update_highlight_surf()
 
+    @property
+    def show_legal_moves(self) -> bool:
+        """Whether legal move dots and capture rings are displayed."""
+        return self._show_legal_moves
+
+    def set_show_legal_moves(self, enabled: bool) -> None:
+        """Toggle visibility of legal move destination markers."""
+        self._show_legal_moves = bool(enabled)
+
+    @property
+    def show_coordinates(self) -> bool:
+        """Whether algebraic rank and file labels are drawn along the edges."""
+        return self._show_coordinates
+
+    def set_show_coordinates(self, enabled: bool) -> None:
+        """Toggle rank/file edge labels and refresh the cached board surface."""
+        flag = bool(enabled)
+        if flag != self._show_coordinates:
+            self._show_coordinates = flag
+            self._board_surf = self._render_empty_board()
+
+    @property
+    def auto_queen(self) -> bool:
+        """Whether pawn promotions default straight to queen (unless Alt is held)."""
+        return self._auto_queen
+
+    def set_auto_queen(self, enabled: bool) -> None:
+        """Enable or disable automatic queen promotion (hold Alt to open picker)."""
+        self._auto_queen = bool(enabled)
+
+    def _should_auto_queen(self) -> bool:
+        if not self._auto_queen:
+            return False
+        try:
+            return not bool(pygame.key.get_mods() & pygame.KMOD_ALT)
+        except pygame.error:
+            return True
+
     def _update_highlight_surf(self) -> None:
         """Re-render move highlight tile matching theme accent."""
         self._hl_surf.fill((0, 0, 0, 0))
@@ -697,7 +741,7 @@ class AnimatedBoard:
                 color = light_color if light else dark_color
                 pygame.draw.rect(surf, color, (x, y, self._sq, self._sq))
 
-                if file == label_file:
+                if self._show_coordinates and file == label_file:
                     coord_color = (
                         self._theme["coord_on_light"] if light
                         else self._theme["coord_on_dark"]
@@ -707,7 +751,7 @@ class AnimatedBoard:
                     cy = y + max(1, int(self._sq * 0.04))
                     surf.blit(lbl, (cx, cy))
 
-                if rank == label_rank:
+                if self._show_coordinates and rank == label_rank:
                     coord_color = (
                         self._theme["coord_on_light"] if light
                         else self._theme["coord_on_dark"]
@@ -1312,6 +1356,9 @@ class AnimatedBoard:
         if self._selected is not None and square in self._legal_targets:
             from_sq = self._selected
             if self._game.is_promotion_move(from_sq, square):
+                if self._should_auto_queen():
+                    self.clear_selection()
+                    return from_sq, square, "q"
                 self._promotion = (from_sq, square)
                 self._promotion_is_premove = False
                 self._promotion_color = player_color
@@ -1385,6 +1432,8 @@ class AnimatedBoard:
             if piece is not None and piece.piece_type == chess.PAWN:
                 promo_rank = 7 if player_color == chess.WHITE else 0
                 if chess.square_rank(square) == promo_rank:
+                    if self._should_auto_queen():
+                        return self._queue_premove_step(from_sq, square, "q")
                     self._promotion = (from_sq, square)
                     self._promotion_is_premove = True
                     self._promotion_color = player_color
@@ -1497,6 +1546,9 @@ class AnimatedBoard:
             legal = self._game.legal_moves_from(origin)
             if drop_sq in legal:
                 if self._game.is_promotion_move(origin, drop_sq):
+                    if self._should_auto_queen():
+                        self.clear_selection()
+                        return "move", (origin, drop_sq, "q")
                     self._selected = origin
                     self._promotion = (origin, drop_sq)
                     self._promotion_is_premove = False
@@ -1520,6 +1572,11 @@ class AnimatedBoard:
                 if piece is not None and piece.piece_type == chess.PAWN:
                     promo_rank = 7 if player_color == chess.WHITE else 0
                     if chess.square_rank(drop_sq) == promo_rank:
+                        if self._should_auto_queen():
+                            queued = self._queue_premove_step(origin, drop_sq, "q")
+                            if queued is not None:
+                                return "premove", queued
+                            return "none", None
                         self._premove_selected = origin
                         self._promotion = (origin, drop_sq)
                         self._promotion_is_premove = True
@@ -2091,9 +2148,10 @@ class AnimatedBoard:
             if piece is not None:
                 self._blit_piece_centered(surface, piece.symbol(), self._square_center(square))
 
-        for target in self._legal_targets:
-            marker = self._ring_surf if target in self._capture_targets else self._dot_surf
-            surface.blit(marker, self.square_to_pixel(target))
+        if self._show_legal_moves:
+            for target in self._legal_targets:
+                marker = self._ring_surf if target in self._capture_targets else self._dot_surf
+                surface.blit(marker, self.square_to_pixel(target))
 
         for target in self._premove_targets:
             surface.blit(self._premove_dot_surf, self.square_to_pixel(target))

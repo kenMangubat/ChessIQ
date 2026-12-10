@@ -1,9 +1,15 @@
-"""Shared project paths."""
+"""Shared project paths and persisted user preferences."""
 
+import json
+import logging
+import math
 import os
 from pathlib import Path
 import shutil
 import sys
+import tempfile
+
+_logger = logging.getLogger(__name__)
 
 
 def resolve_base_dir() -> Path:
@@ -158,4 +164,151 @@ MONO_FONT_FAMILY: str = (
     if sys.platform == "win32"
     else "Consolas,Menlo,DejaVu Sans Mono,Liberation Mono,monospace"
 )
+
+# ── Persisted user settings ──────────────────────────────────────────
+VALID_VOICE_MODES: tuple[str, ...] = ("voice_and_text", "text_only", "off")
+VALID_BOARD_THEMES: tuple[str, ...] = ("lichess_green", "green", "wood")
+DEFAULT_PLAYER_NAME: str = "Player"
+MAX_PLAYER_NAME_LENGTH: int = 18
+
+DEFAULT_USER_SETTINGS: dict[str, object] = {
+    "music_volume": 45,
+    "sfx_volume": 70,
+    "voice_volume": 70,
+    "voice_mode": "voice_and_text",
+    "low_time_warning": True,
+    "premove_enabled": True,
+    "auto_queen": False,
+    "show_legal_moves": True,
+    "show_coordinates": True,
+    "confirm_actions": True,
+    "player_name": DEFAULT_PLAYER_NAME,
+    "board_theme": "lichess_green",
+    "fullscreen": True,
+    "last_time_control": "5 min",
+}
+
+
+def get_settings_path() -> Path:
+    """Return the per-user JSON file storing persisted Chess Ken settings."""
+    return get_user_data_dir() / "settings.json"
+
+
+def get_saved_games_dir() -> Path:
+    """Return the per-user directory used for exported PGN files."""
+    return get_user_data_dir() / "saved_games"
+
+
+def sanitize_player_name(raw: object) -> str:
+    """Clean a user-supplied display name, falling back to ``DEFAULT_PLAYER_NAME``."""
+    if not isinstance(raw, str):
+        return DEFAULT_PLAYER_NAME
+    printable = "".join(ch for ch in raw if ch.isprintable())
+    collapsed = " ".join(printable.split())
+    trimmed = collapsed[:MAX_PLAYER_NAME_LENGTH].strip()
+    return trimmed if trimmed else DEFAULT_PLAYER_NAME
+
+
+def _clamp_int_percent(value: object, default: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        return default
+    return max(0, min(100, round(numeric)))
+
+
+def normalize_user_settings(raw: object) -> dict[str, object]:
+    """Validate and clamp a raw settings mapping against ``DEFAULT_USER_SETTINGS``."""
+    result: dict[str, object] = dict(DEFAULT_USER_SETTINGS)
+    if not isinstance(raw, dict):
+        return result
+
+    for key in ("music_volume", "sfx_volume", "voice_volume"):
+        result[key] = _clamp_int_percent(raw.get(key), int(DEFAULT_USER_SETTINGS[key]))
+
+    voice_mode = raw.get("voice_mode")
+    if isinstance(voice_mode, str) and voice_mode in VALID_VOICE_MODES:
+        result["voice_mode"] = voice_mode
+
+    board_theme = raw.get("board_theme")
+    if isinstance(board_theme, str) and board_theme in VALID_BOARD_THEMES:
+        result["board_theme"] = board_theme
+
+    for key in (
+        "low_time_warning",
+        "premove_enabled",
+        "auto_queen",
+        "show_legal_moves",
+        "show_coordinates",
+        "confirm_actions",
+        "fullscreen",
+    ):
+        val = raw.get(key)
+        if isinstance(val, bool):
+            result[key] = val
+
+    if "player_name" in raw:
+        result["player_name"] = sanitize_player_name(raw.get("player_name"))
+
+    last_tc = raw.get("last_time_control")
+    if isinstance(last_tc, str):
+        cleaned_tc = " ".join("".join(ch for ch in last_tc if ch.isprintable()).split())
+        if 0 < len(cleaned_tc) <= 32:
+            result["last_time_control"] = cleaned_tc
+
+    return result
+
+
+def _atomic_write_json(path: Path, payload: object) -> bool:
+    """Write JSON atomically via a same-directory temporary file and ``os.replace``."""
+    tmp_path: Path | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            json.dump(payload, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+        return True
+    except OSError as exc:
+        _logger.warning("Could not save %s: %s", path.name, exc)
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return False
+
+
+def load_user_settings(path: Path | None = None) -> dict[str, object]:
+    """Load persisted settings, safely returning normalized defaults on error."""
+    target = path if path is not None else get_settings_path()
+    try:
+        if not target.is_file():
+            return dict(DEFAULT_USER_SETTINGS)
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        return normalize_user_settings(raw)
+    except (OSError, ValueError, TypeError) as exc:
+        _logger.warning("Could not read settings from %s (%s); using defaults.", target, exc)
+        return dict(DEFAULT_USER_SETTINGS)
+
+
+def save_user_settings(settings: dict[str, object], path: Path | None = None) -> bool:
+    """Normalize and atomically persist user settings to JSON."""
+    target = path if path is not None else get_settings_path()
+    return _atomic_write_json(target, normalize_user_settings(settings))
+
 

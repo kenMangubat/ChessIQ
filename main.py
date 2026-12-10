@@ -24,6 +24,7 @@ from others.config import (
     BASE_DIR,
     BG_MUSIC_PATH,
     BOOK_DB_PATH,
+    DEFAULT_USER_SETTINGS,
     ENGINE_DIR,
     ICON_ICO_PATH,
     ICON_MASTER_PATH,
@@ -39,6 +40,9 @@ from others.config import (
     VOICE_DIR,
     get_stockfish_path,
     get_user_data_dir,
+    load_user_settings,
+    normalize_user_settings,
+    save_user_settings,
 )
 from screens.dashboard import DashboardScreen
 from screens.game import GameScreen
@@ -648,16 +652,8 @@ class App:
         pygame.init()
         _set_window_icon()
 
-        # full-screen display (uses physical pixels when DPI awareness is active);
-        # prefer vsync when supported by the video driver, falling back cleanly.
-        try:
-            self.screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN, vsync=1)
-        except pygame.error:
-            try:
-                self.screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
-            except pygame.error as exc:
-                logger.warning("Fullscreen mode unavailable (%s); falling back to 1280x720 window.", exc)
-                self.screen = pygame.display.set_mode((1280, 720))
+        self._settings: dict[str, object] = load_user_settings()
+        self.screen = self._create_display_surface(bool(self._settings["fullscreen"]))
         pygame.display.set_caption(WINDOW_TITLE)
         pygame.mouse.set_visible(True)
 
@@ -668,24 +664,24 @@ class App:
         self._perf_overlay = _PerfOverlay()
         self._warning_banner = _StartupWarningBanner(startup_warnings)
         self.running: bool = True
-        self._volume_percent = 70
-        self._sound_manager = SoundManager(volume=self._volume_percent / 100.0)
-        self._premove_enabled: bool = True
+        self._volume_percent = int(self._settings["sfx_volume"])
+        self._sound_manager = SoundManager(
+            volume=self._volume_percent / 100.0,
+            sfx_volume=int(self._settings["sfx_volume"]) / 100.0,
+            music_volume=int(self._settings["music_volume"]) / 100.0,
+            voice_volume=int(self._settings["voice_volume"]) / 100.0,
+        )
+        self._premove_enabled: bool = bool(self._settings["premove_enabled"])
         self._selected_opponent: dict[str, object] | None = None
         self._settings_return_screen = "dashboard"
+        self._paused_game_screen: GameScreen | None = None
         self._sync_menu_music("dashboard")
 
         # screen registry — maps names to factory callables
         self._screen_factories: dict[str, callable] = {
             "dashboard": lambda: DashboardScreen(self.screen),
             "opponent_select": lambda: OpponentSelectScreen(self.screen),
-            "game": lambda: GameScreen(
-                self.screen,
-                self._get_selected_opponent(),
-                premove_enabled=self._premove_enabled,
-                sound_manager=self._sound_manager,
-                defer_greeting=True,
-            ),
+            "game": lambda: self._build_game_screen(defer_greeting=True),
             "settings": lambda: SettingsScreen(
                 self.screen,
                 self._volume_percent,
@@ -693,6 +689,9 @@ class App:
                 self._settings_return_screen,
                 premove_enabled=self._premove_enabled,
                 on_premove_changed=self._set_premove_enabled,
+                settings=self._settings,
+                on_settings_changed=self._apply_user_settings,
+                on_reset_defaults=self._reset_user_settings,
             ),
         }
 
@@ -726,6 +725,9 @@ class App:
                     self.running = False
                 elif event.type == pygame.KEYDOWN and event.key == pygame.K_F3:
                     self._perf_overlay.toggle()
+                elif event.type == pygame.KEYDOWN and event.key == pygame.K_F11:
+                    self._toggle_fullscreen()
+                    continue
                 elif event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
                     if not self._current_screen.captures_escape():
                         self._navigate("dashboard")
@@ -796,6 +798,13 @@ class App:
                 "game" if isinstance(self._current_screen, GameScreen) else "dashboard"
             )
 
+        preserving_game = target == "settings" and isinstance(self._current_screen, GameScreen)
+        restoring_game = (
+            target == "game"
+            and getattr(self, "_paused_game_screen", None) is not None
+            and not isinstance(self._current_screen, OpponentSelectScreen)
+        )
+
         # Snapshot outgoing screen for a smooth cross-fade into the incoming screen
         if self._has_drawn_frame:
             size = self.screen.get_size()
@@ -811,17 +820,45 @@ class App:
         else:
             self._transition_active = False
 
-        factory = self._screen_factories.get(target)
-        self._current_screen.close()
-        if factory is not None:
-            resolved_target = target
-            self._current_screen = factory()
+        if preserving_game:
+            self._current_screen.next_screen = None
+            self._paused_game_screen = self._current_screen
+            self._sound_manager.stop_voice()
+            resolved_target = "settings"
+            self._current_screen = self._screen_factories["settings"]()
+        elif restoring_game:
+            paused = self._paused_game_screen
+            self._paused_game_screen = None
+            assert paused is not None
+            self._current_screen.close()
+            resolved_target = "game"
+            if paused.screen.get_size() != self.screen.get_size() or paused.screen is not self.screen:
+                snapshot = paused.detach_live_state()
+                paused.close()
+                rebuilt = self._build_game_screen(defer_greeting=True)
+                rebuilt.restore_live_state(snapshot)
+                rebuilt.apply_settings(self._settings)
+                self._current_screen = rebuilt
+            else:
+                paused.apply_settings(self._settings)
+                paused.next_screen = None
+                self._current_screen = paused
         else:
-            # unknown screen — fall back to dashboard
-            resolved_target = "dashboard"
-            self._current_screen = self._screen_factories["dashboard"]()
+            paused = getattr(self, "_paused_game_screen", None)
+            if paused is not None:
+                self._paused_game_screen = None
+                paused.close()
+            factory = self._screen_factories.get(target)
+            self._current_screen.close()
+            if factory is not None:
+                resolved_target = target
+                self._current_screen = factory()
+            else:
+                # unknown screen — fall back to dashboard
+                resolved_target = "dashboard"
+                self._current_screen = self._screen_factories["dashboard"]()
 
-        if not self._transition_active:
+        if not self._transition_active and not restoring_game:
             self._current_screen.on_transition_complete()
 
         self._sync_menu_music(resolved_target)
@@ -848,14 +885,109 @@ class App:
             raise RuntimeError("No opponent has been selected.")
         return self._selected_opponent
 
+    def _create_display_surface(self, fullscreen: bool) -> pygame.Surface:
+        """Create a fullscreen or windowed (1280x720) Pygame surface with safe fallbacks."""
+        if fullscreen:
+            try:
+                return pygame.display.set_mode((0, 0), pygame.FULLSCREEN, vsync=1)
+            except pygame.error:
+                try:
+                    return pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+                except pygame.error as exc:
+                    logger.warning(
+                        "Fullscreen mode unavailable (%s); falling back to 1280x720 window.",
+                        exc,
+                    )
+        try:
+            return pygame.display.set_mode((1280, 720), vsync=1)
+        except pygame.error:
+            return pygame.display.set_mode((1280, 720))
+
+    def _build_game_screen(self, *, defer_greeting: bool = True) -> GameScreen:
+        return GameScreen(
+            self.screen,
+            self._get_selected_opponent(),
+            premove_enabled=self._premove_enabled,
+            sound_manager=self._sound_manager,
+            defer_greeting=defer_greeting,
+            settings=self._settings,
+            on_time_control_changed=self._on_time_control_changed,
+        )
+
+    def _rebuild_current_screen_for_display(self) -> None:
+        """Recreate the active screen after a fullscreen/windowed resolution switch."""
+        self._transition_active = False
+        self._transition_surf = None
+        cur = self._current_screen
+        if isinstance(cur, GameScreen):
+            snapshot = cur.detach_live_state()
+            cur.close()
+            rebuilt = self._build_game_screen(defer_greeting=True)
+            rebuilt.restore_live_state(snapshot)
+            rebuilt.apply_settings(self._settings)
+            self._current_screen = rebuilt
+        elif isinstance(cur, SettingsScreen):
+            cur.close()
+            self._current_screen = self._screen_factories["settings"]()
+        elif isinstance(cur, OpponentSelectScreen):
+            cur.close()
+            self._current_screen = self._screen_factories["opponent_select"]()
+        else:
+            cur.close()
+            self._current_screen = self._screen_factories["dashboard"]()
+
+    def _toggle_fullscreen(self) -> None:
+        updated = dict(self._settings)
+        updated["fullscreen"] = not bool(self._settings["fullscreen"])
+        self._apply_user_settings(updated)
+
+    def _apply_user_settings(self, new_settings: dict[str, object]) -> None:
+        """Apply updated user settings to audio, display mode, active match, and disk."""
+        prev_fullscreen = bool(self._settings.get("fullscreen", True))
+        normalized = normalize_user_settings(new_settings)
+        self._settings = normalized
+        self._volume_percent = int(normalized["sfx_volume"])
+        self._premove_enabled = bool(normalized["premove_enabled"])
+        self._sound_manager.set_sfx_volume(int(normalized["sfx_volume"]) / 100.0)
+        self._sound_manager.set_music_volume(int(normalized["music_volume"]) / 100.0)
+        self._sound_manager.set_voice_volume(int(normalized["voice_volume"]) / 100.0)
+        save_user_settings(self._settings)
+
+        want_fullscreen = bool(normalized["fullscreen"])
+        if want_fullscreen != prev_fullscreen:
+            prev_size = self.screen.get_size()
+            self.screen = self._create_display_surface(want_fullscreen)
+            pygame.display.set_caption(WINDOW_TITLE)
+            _set_window_icon()
+            if self.screen.get_size() != prev_size or self._current_screen.screen is not self.screen:
+                self._rebuild_current_screen_for_display()
+            return
+
+        if isinstance(self._current_screen, GameScreen):
+            self._current_screen.apply_settings(self._settings)
+
+    def _reset_user_settings(self) -> dict[str, object]:
+        """Restore default user preferences, apply immediately, and persist."""
+        defaults = dict(DEFAULT_USER_SETTINGS)
+        self._apply_user_settings(defaults)
+        return dict(self._settings)
+
+    def _on_time_control_changed(self, label: str) -> None:
+        if self._settings.get("last_time_control") == label:
+            return
+        self._settings["last_time_control"] = label
+        save_user_settings(self._settings)
+
     def _set_volume(self, volume: int) -> None:
         """Keep the settings value when the settings screen is reopened."""
-        self._volume_percent = volume
-        self._sound_manager.set_volume(volume / 100.0)
+        self._volume_percent = max(0, min(100, int(volume)))
+        self._settings["sfx_volume"] = self._volume_percent
+        self._sound_manager.set_sfx_volume(self._volume_percent / 100.0)
 
     def _set_premove_enabled(self, enabled: bool) -> None:
         """Keep the premove setting across screens and clear queued premoves if disabled."""
         self._premove_enabled = bool(enabled)
+        self._settings["premove_enabled"] = self._premove_enabled
         if isinstance(self._current_screen, GameScreen):
             self._current_screen.set_premove_enabled(self._premove_enabled)
 
@@ -864,8 +996,14 @@ class App:
     # ------------------------------------------------------------------
 
     def _shutdown(self) -> None:
-        """Close the active screen (stopping any bot worker), then quit."""
+        """Close the active (and any paused) screen, save settings, then quit."""
+        paused = getattr(self, "_paused_game_screen", None)
+        if paused is not None:
+            self._paused_game_screen = None
+            paused.close()
         self._current_screen.close()
+        if hasattr(self, "_settings"):
+            save_user_settings(self._settings)
         self._sound_manager.stop_music()
         pygame.quit()
         sys.exit()

@@ -1223,15 +1223,15 @@ def test_hamburger_menu_actions_after_game_over():
     pygame.init()
     setup_screen = GameScreen(pygame.display.set_mode((1280, 720)), _OPPONENT)
     # Pre-match setup menu omits Resign, Offer Draw, and Quit
-    assert setup_screen._menu.actions == ("resume", "restart", "dashboard")
+    assert setup_screen._menu.actions == ("resume", "settings", "restart", "dashboard")
     assert "resign" not in setup_screen._menu.actions
     assert "offer_draw" not in setup_screen._menu.actions
     assert "opponent_select" not in setup_screen._menu.actions
     setup_screen.close()
 
     screen, _ = _game_screen("White")
-    # Active match includes Resign, Offer Draw, and Exit (no duplicate Quit)
-    assert screen._menu.actions == ("resume", "resign", "offer_draw", "restart", "dashboard")
+    # Active match includes Settings, Resign, Offer Draw, and Exit (no duplicate Quit)
+    assert screen._menu.actions == ("resume", "settings", "resign", "offer_draw", "restart", "dashboard")
     assert "resign" in screen._menu.actions
     assert "offer_draw" in screen._menu.actions
     assert "opponent_select" not in screen._menu.actions
@@ -1240,7 +1240,7 @@ def test_hamburger_menu_actions_after_game_over():
     # End game by resignation -> only Resume, Restart, Quit remain
     screen._resign()
     assert screen._game.is_game_over
-    assert screen._menu.actions == ("resume", "restart", "opponent_select")
+    assert screen._menu.actions == ("resume", "settings", "restart", "opponent_select")
     assert "resign" not in screen._menu.actions
     assert "offer_draw" not in screen._menu.actions
 
@@ -1291,7 +1291,7 @@ def test_hamburger_menu_actions_after_game_over():
     screen._apply_bot_move(chess.Move.from_uci("d8h4"))
     _finish_animation(screen)
     assert screen._game.is_checkmate
-    assert screen._menu.actions == ("resume", "restart", "opponent_select")
+    assert screen._menu.actions == ("resume", "settings", "restart", "opponent_select")
 
     # Clicking Quit navigates to opponent_select
     screen._show_endgame_popup = False
@@ -3410,6 +3410,439 @@ def test_restart_confirmation_popover():
         assert gs.is_restart_confirm_open is False
         assert gs._game_started is False
         gs.close()
+
+
+def test_user_settings_and_bot_stats_persistence():
+    """Settings round-trip atomically, clamp ranges, and survive corruption."""
+    import tempfile
+    from pathlib import Path
+    from others.config import (
+        DEFAULT_USER_SETTINGS,
+        load_user_settings,
+        sanitize_player_name,
+        save_user_settings,
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = Path(tmp) / "settings.json"
+        assert load_user_settings(cfg) == DEFAULT_USER_SETTINGS
+
+        # Invalid & out-of-range inputs are safely normalized
+        assert save_user_settings(
+            {
+                "music_volume": 180,
+                "sfx_volume": -10,
+                "voice_volume": True,
+                "voice_mode": "text_only",
+                "board_theme": "wood",
+                "auto_queen": True,
+                "show_legal_moves": False,
+                "show_coordinates": False,
+                "confirm_actions": False,
+                "low_time_warning": False,
+                "fullscreen": False,
+                "player_name": "  Ken\x00   Harvey Mangubat Extra  ",
+                "last_time_control": "3 + 2",
+            },
+            cfg,
+        )
+        loaded = load_user_settings(cfg)
+        assert loaded["music_volume"] == 100
+        assert loaded["sfx_volume"] == 0
+        assert loaded["voice_volume"] == DEFAULT_USER_SETTINGS["voice_volume"]
+        assert loaded["voice_mode"] == "text_only"
+        assert loaded["board_theme"] == "wood"
+        assert loaded["auto_queen"] is True
+        assert loaded["show_legal_moves"] is False
+        assert loaded["show_coordinates"] is False
+        assert loaded["confirm_actions"] is False
+        assert loaded["low_time_warning"] is False
+        assert loaded["fullscreen"] is False
+        assert loaded["player_name"] == "Ken Harvey Manguba"
+        assert loaded["last_time_control"] == "3 + 2"
+        assert sanitize_player_name("   \t\n  ") == "Player"
+
+        # Corrupt JSON recovers cleanly to defaults
+        cfg.write_text("{not valid json", encoding="utf-8")
+        assert load_user_settings(cfg) == DEFAULT_USER_SETTINGS
+
+
+def test_settings_screen_controls_name_input_reset_and_escape():
+    """Redesigned warm SettingsScreen handles sliders, voice mode, theme swatches, name edit, reset, and Esc."""
+    pygame.init()
+    surf = pygame.display.set_mode((1280, 720))
+    snapshots: list[dict[str, object]] = []
+    scr = SettingsScreen(
+        surf,
+        return_screen="game",
+        on_settings_changed=snapshots.append,
+    )
+    assert scr.captures_escape() is True
+    scr.draw()
+
+    # Board theme swatch -> Walnut ("wood")
+    scr.handle_events(
+        [pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=scr._theme_rects["wood"].center)]
+    )
+    assert scr.settings["board_theme"] == "wood"
+
+    # Voice commentary segmented control -> text_only
+    scr.handle_events(
+        [pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=scr._voice_segs[1].center)]
+    )
+    assert scr.settings["voice_mode"] == "text_only"
+
+    # Music slider drag to far left -> 0%
+    m_track = scr._slider_tracks["music_volume"]
+    scr.handle_events(
+        [
+            pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(m_track.left, m_track.centery)),
+            pygame.event.Event(pygame.MOUSEBUTTONUP, button=1, pos=(m_track.left, m_track.centery)),
+        ]
+    )
+    assert scr.settings["music_volume"] == 0
+
+    # Auto-queen toggle ON
+    aq_rect = scr._toggle_switches["auto_queen"]
+    scr.handle_events([pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=aq_rect.center)])
+    assert scr.settings["auto_queen"] is True
+
+    # Inline player name focus, clear, type, Enter to commit
+    scr.handle_events(
+        [pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=scr._name_input_rect.center)]
+    )
+    events = [pygame.event.Event(pygame.KEYDOWN, key=pygame.K_BACKSPACE, unicode="") for _ in range(10)]
+    for ch in "Harvey":
+        events.append(pygame.event.Event(pygame.KEYDOWN, key=ord(ch.lower()), unicode=ch))
+    events.append(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN, unicode="\r"))
+    scr.handle_events(events)
+    assert scr.settings["player_name"] == "Harvey"
+
+    # Reset defaults restores cleanly
+    scr.handle_events(
+        [pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=scr._btn_reset.base_rect.center)]
+    )
+    assert scr.settings["board_theme"] == "lichess_green"
+    assert scr.settings["voice_mode"] == "voice_and_text"
+    assert scr.settings["auto_queen"] is False
+    assert scr.settings["player_name"] == "Player"
+    assert len(snapshots) >= 5
+
+    # Esc returns directly to caller screen ("game"), never hardcoding dashboard
+    scr.handle_events([pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE, unicode="")])
+    assert scr.next_screen == "game"
+
+    # Narrow mobile viewport scrolls cleanly without crashing
+    narrow = SettingsScreen(pygame.display.set_mode((480, 800)))
+    assert narrow._max_scroll_y > 0
+    narrow.handle_events([pygame.event.Event(pygame.MOUSEWHEEL, x=0, y=-2)])
+    assert narrow._scroll_y > 0
+    narrow.update(1 / 60.0)
+    narrow.draw()
+
+
+def test_major_update_game_qol_features():
+    """Verify board toggles, auto-queen (+ Alt), confirm_actions, voice_mode, captured, PGN/FEN, eval dedup, stats, F1."""
+    import tempfile
+    from pathlib import Path
+    from unittest.mock import patch
+    from bots.ken_bot import PlayerMoveEvaluation
+    from others.config import DEFAULT_USER_SETTINGS
+    from screens.game import compute_captured_pieces
+
+    pygame.init()
+    surf = pygame.display.set_mode((1280, 720))
+    tc_changes: list[str] = []
+    custom_settings = dict(DEFAULT_USER_SETTINGS)
+    custom_settings.update(
+        {
+            "player_name": "Ken",
+            "board_theme": "wood",
+            "show_legal_moves": False,
+            "show_coordinates": False,
+            "auto_queen": True,
+            "confirm_actions": False,
+            "voice_mode": "text_only",
+            "last_time_control": "3 + 2",
+        }
+    )
+    gs = GameScreen(
+        surf,
+        _OPPONENT,
+        settings=custom_settings,
+        on_time_control_changed=tc_changes.append,
+    )
+    gs._bot = KenBot("Sick Ken", log_provenance=False)
+    gs._bot_worker = FakeWorker()
+    assert gs._selected_time_control == "3 + 2"
+    assert gs._board.theme == "wood"
+    assert gs._board.show_legal_moves is False
+    assert gs._board.show_coordinates is False
+    assert gs._board.auto_queen is True
+
+    gs.select_time_control("10 min")
+    assert tc_changes == ["10 min"]
+
+    # Board coordinate cache updates when toggled ON
+    raw_no_coord = pygame.image.tobytes(gs._board._board_surf, "RGB")
+    gs.apply_settings({**custom_settings, "show_coordinates": True, "show_legal_moves": True})
+    raw_with_coord = pygame.image.tobytes(gs._board._board_surf, "RGB")
+    assert raw_no_coord != raw_with_coord
+
+    # Auto-queen skips picker on click promotion unless Alt is held
+    gs._selected_side = "White"
+    gs._start_match()
+    gs._game = ChessGame("4k3/P7/8/8/8/8/8/4K3 w - - 0 1")
+    gs._board.attach_game(gs._game, flipped=False)
+    a7 = gs._board.square_to_pixel(chess.A7)
+    a8 = gs._board.square_to_pixel(chess.A8)
+    half = gs._board._sq // 2
+    with patch("pygame.key.get_mods", return_value=0):
+        gs._board.handle_click(a7[0] + half, a7[1] + half, chess.WHITE)
+        promo_move = gs._board.handle_click(a8[0] + half, a8[1] + half, chess.WHITE)
+        assert promo_move == (chess.A7, chess.A8, "q")
+        assert gs._board.promotion_pending is False
+    with patch("pygame.key.get_mods", return_value=pygame.KMOD_ALT):
+        gs._board.handle_click(a7[0] + half, a7[1] + half, chess.WHITE)
+        promo_move_alt = gs._board.handle_click(a8[0] + half, a8[1] + half, chess.WHITE)
+        assert promo_move_alt is None
+        assert gs._board.promotion_pending is True
+        gs._board.cancel_promotion()
+
+    # Captured pieces helper sorts Q R B N P and clamps extra promoted pieces at 0
+    promo_board = chess.Board("4k3/8/8/8/8/8/8/QQQ1K3 w - - 0 1")
+    by_w, by_b = compute_captured_pieces(promo_board)
+    assert by_w == ("Q", "R", "R", "B", "B", "N", "N", "P", "P", "P", "P", "P", "P", "P", "P")
+    assert "Q" not in by_b
+
+    # Start clean game for PGN/FEN export, quality tally dedup, F1 modal, and instant resign
+    gs._begin_new_game()
+    gs._apply_player_move(chess.E2, chess.E4, None, animate=False)
+    ev = PlayerMoveEvaluation(
+        generation=gs._match_generation,
+        move_ply=1,
+        player_move_number=1,
+        event="PLAYER_GREAT",
+        cp_loss=0,
+        move_uci="e2e4",
+    )
+    gs._record_player_move_eval(ev)
+    gs._record_player_move_eval(ev)  # duplicate ply ignored
+    assert gs.move_quality_counts["PLAYER_GREAT"] == 1
+    assert len(gs._evaluated_plies) == 1
+
+    # Ctrl+C copies currently viewed FEN
+    copied_vals: list[str] = []
+    with patch("screens.game.copy_text_to_clipboard", side_effect=lambda t: copied_vals.append(t) or True):
+        gs.handle_events([pygame.event.Event(pygame.KEYDOWN, key=pygame.K_c, mod=pygame.KMOD_CTRL)])
+    assert copied_vals == [gs.current_viewed_fen()]
+
+    # F1 toggles keyboard shortcuts modal; Esc closes it cleanly
+    assert gs.is_shortcuts_modal_open is False
+    gs.handle_events([pygame.event.Event(pygame.KEYDOWN, key=pygame.K_F1, mod=0)])
+    assert gs.is_shortcuts_modal_open is True
+    assert gs.captures_escape() is True
+    gs.draw()
+    gs.handle_events([pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE, mod=0)])
+    assert gs.is_shortcuts_modal_open is False
+
+    # Hamburger "settings" action requests transition to settings screen
+    gs._handle_menu_action("settings")
+    assert gs.next_screen == "settings"
+    gs.next_screen = None
+
+    # confirm_actions=False resigns immediately
+    gs._handle_menu_action("resign")
+    assert gs._game.is_game_over is True
+
+    # PGN export lives below the notation board (not inside the Game Over popup),
+    # and the move-review breakdown is docked inside the notation board.
+    from screens.game import classify_summary_move
+
+    assert classify_summary_move(None, 0) == "PLAYER_BEST"
+    assert classify_summary_move(None, 15) == "PLAYER_BEST"
+    assert classify_summary_move(None, 32) == "PLAYER_GOOD"
+    assert classify_summary_move("PLAYER_GREAT", 0) == "PLAYER_GREAT"
+    assert classify_summary_move("PLAYER_DUBIOUS", 80) == "PLAYER_DUBIOUS"
+    assert classify_summary_move("PLAYER_MISTAKE", 130) == "PLAYER_MISTAKE"
+    assert classify_summary_move("PLAYER_BLUNDER", 260) == "PLAYER_BLUNDER"
+
+    assert not hasattr(gs, "_btn_popup_copy_pgn")
+    assert not hasattr(gs, "_btn_popup_save_pgn")
+    # Move review starts hidden until the player clicks Analyze
+    assert gs.analysis_state == "idle"
+    assert gs._can_show_analysis is True
+    assert gs._sidebar_show_summary is False
+    assert gs._analyze_bar_rect.height > 20
+    assert gs._sidebar_show_pgn is True
+    assert gs._pgn_bar_rect.top >= gs._analyze_bar_rect.bottom
+    assert gs._analyze_bar_rect.top >= gs._review_bar_rect.bottom
+    assert gs._review_bar_rect.top >= gs._moves_rect.bottom
+
+    # Clicking Analyze dismisses the popup and plays expand -> scan -> reveal animations
+    gs._reduced_motion = False
+    gs.handle_events(
+        [
+            pygame.event.Event(
+                pygame.MOUSEBUTTONDOWN,
+                button=1,
+                pos=gs._btn_analyze.base_rect.center,
+            )
+        ]
+    )
+    assert gs._show_endgame_popup is False
+    assert gs.analysis_state == "analyzing"
+    for _ in range(15):
+        gs.update(1 / 60.0)
+    assert 0.0 < gs._analysis_scan_t < 1.0
+    gs.draw()
+    for _ in range(75):
+        gs.update(1 / 60.0)
+    assert gs.analysis_state == "revealed"
+    assert gs._analysis_expand_t == 1.0
+    assert gs._analysis_reveal_t == 1.0
+    assert gs._sidebar_show_summary is True
+    assert gs._moves_rect.contains(gs._summary_rect)
+    gs.draw()
+
+    # Clicking Hide smoothly collapses back to idle Analyze trigger
+    gs.handle_events(
+        [
+            pygame.event.Event(
+                pygame.MOUSEBUTTONDOWN,
+                button=1,
+                pos=gs._summary_hide_rect.center,
+            )
+        ]
+    )
+    assert gs.analysis_state == "idle"
+    for _ in range(30):
+        gs.update(1 / 60.0)
+    assert gs._analysis_expand_t == 0.0
+    assert gs._sidebar_show_summary is False
+
+    # Every Chess.com-style classification badge renders to exact requested size
+    for b_key in (
+        "PLAYER_BRILLIANT",
+        "PLAYER_GREAT",
+        "PLAYER_BEST",
+        "PLAYER_GOOD",
+        "PLAYER_DUBIOUS",
+        "PLAYER_MISTAKE",
+        "PLAYER_BLUNDER",
+    ):
+        badge = gs._get_quality_badge_icon(b_key, 18)
+        assert badge.get_size() == (18, 18)
+
+    # Clicking sidebar Copy PGN button copies PGN text cleanly
+    pgn_copied: list[str] = []
+    with patch("screens.game.copy_text_to_clipboard", side_effect=lambda t: pgn_copied.append(t) or True):
+        gs.handle_events(
+            [
+                pygame.event.Event(
+                    pygame.MOUSEBUTTONDOWN,
+                    button=1,
+                    pos=gs._btn_sidebar_copy_pgn.base_rect.center,
+                )
+            ]
+        )
+    pgn_text = gs.export_pgn()
+    assert pgn_copied == [pgn_text]
+    assert gs._sidebar_copy_timer > 0.0
+    assert '[White "Ken"]' in pgn_text
+    assert '[Black "Sick Ken"]' in pgn_text
+    assert '[Result "0-1"]' in pgn_text
+    assert "1. e4" in pgn_text
+    with tempfile.TemporaryDirectory() as tmp:
+        saved_path = gs.save_pgn_to_disk(Path(tmp))
+        assert saved_path.is_file()
+        assert saved_path.read_text(encoding="utf-8") == pgn_text
+
+    # Restarting hides post-game sidebar summary and PGN export bar cleanly
+    gs._begin_new_game()
+    assert gs._sidebar_show_summary is False
+    assert gs._sidebar_show_pgn is False
+    assert gs._moves_list_h == gs._moves_rect.height
+
+    # voice_mode="off" dismisses active bubble immediately
+    gs.apply_settings({**custom_settings, "voice_mode": "off"})
+    assert gs._speech.is_visible is False
+    gs.close()
+
+
+def test_app_preserves_paused_game_across_settings():
+    """Navigating game -> settings -> game reuses the live GameScreen instead of resetting it."""
+    from unittest.mock import MagicMock
+    from main import App
+    from others.config import DEFAULT_USER_SETTINGS
+    from screens.dashboard import DashboardScreen
+
+    pygame.init()
+    surf = pygame.display.set_mode((1280, 720))
+    gs = GameScreen(surf, _OPPONENT)
+    gs._bot = KenBot("Sick Ken", log_provenance=False)
+    gs._bot_worker = FakeWorker()
+    gs._selected_side = "White"
+    gs._start_match()
+    gs._apply_player_move(chess.E2, chess.E4, None, animate=False)
+
+    app = App.__new__(App)
+    app.screen = surf
+    app.clock = pygame.time.Clock()
+    app.running = True
+    app._settings = dict(DEFAULT_USER_SETTINGS)
+    app._settings_return_screen = "dashboard"
+    app._selected_opponent = _OPPONENT
+    app._paused_game_screen = None
+    app._has_drawn_frame = False
+    app._transition_surf = None
+    app._transition_elapsed = 0.0
+    app._transition_active = False
+    app._sound_manager = MagicMock()
+    app._current_screen = gs
+    app._screen_factories = {
+        "dashboard": lambda: DashboardScreen(surf),
+        "settings": lambda: SettingsScreen(
+            surf,
+            return_screen=app._settings_return_screen,
+            settings=app._settings,
+        ),
+        "game": lambda: GameScreen(surf, _OPPONENT),
+    }
+
+    app._navigate("settings")
+    assert isinstance(app._current_screen, SettingsScreen)
+    assert app._paused_game_screen is gs
+    assert app._settings_return_screen == "game"
+
+    app._settings["board_theme"] = "wood"
+    app._navigate("game")
+    assert app._current_screen is gs
+    assert app._paused_game_screen is None
+    assert gs._board.theme == "wood"
+    assert gs._game.san_moves == ["e4"]
+
+    # Simulated display resize transfers moves and live bot worker cleanly
+    new_surf = pygame.display.set_mode((1366, 768))
+    worker_ref = gs._bot_worker
+    app.screen = new_surf
+    app._build_game_screen = lambda defer_greeting=True: GameScreen(
+        app.screen, _OPPONENT, settings=app._settings, defer_greeting=defer_greeting
+    )
+    app._rebuild_current_screen_for_display()
+    assert isinstance(app._current_screen, GameScreen)
+    assert app._current_screen is not gs
+    assert app._current_screen._bot_worker is worker_ref
+    assert app._current_screen._game.san_moves == ["e4"]
+    assert gs._bot_worker is None
+    gs = app._current_screen
+
+    # Navigating away to dashboard after pausing closes the stashed match cleanly
+    app._navigate("settings")
+    assert app._paused_game_screen is gs
+    app._navigate("dashboard")
+    assert app._paused_game_screen is None
+    app._current_screen.close()
 
 
 if __name__ == "__main__":

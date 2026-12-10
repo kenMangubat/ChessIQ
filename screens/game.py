@@ -1,20 +1,25 @@
 """Bot match setup and interactive game screen for Chess Ken."""
 
 from collections import deque
+from collections.abc import Callable
 import ctypes
+import datetime
 import logging
 import math
 import os
 from pathlib import Path
 import random
+import subprocess
 import sys
 import threading
 
 import chess
+import chess.pgn
 import numpy as np
 import pygame
 
 from bots.ken_bot import (
+    BEST_MOVE_TOLERANCE_CP,
     BotWorker,
     KenBot,
     PlayerMoveEvaluation,
@@ -31,10 +36,14 @@ from chess_logic.chess_game import (
 )
 from others.config import (
     ASSETS_DIR,
+    DEFAULT_USER_SETTINGS,
     MONO_FONT_FAMILY,
     OPENINGS_TSV_PATH,
     SYMBOL_FONT_FAMILY,
     UI_FONT_FAMILY,
+    get_saved_games_dir,
+    normalize_user_settings,
+    sanitize_player_name,
 )
 from screens.base_screen import BaseScreen
 from ui.animated_board import (
@@ -73,8 +82,124 @@ from ui.speech_bubble import (
 logger = logging.getLogger(__name__)
 
 _NOTICE_DURATION = 2.5  # seconds a short sidebar notice stays visible
+_LOW_TIME_WARN_THRESHOLD = 15.0  # play a soft tick each whole second at/below 15s
+_ANALYSIS_EXPAND_DURATION = 0.34  # drawer glide open / close duration
+_ANALYSIS_SCAN_DURATION = 0.52    # animated post-game scan sweep before reveal
+_ANALYSIS_REVEAL_DURATION = 0.62  # staggered badge pop + rolling count cascade
 PLAYER_USERNAME = "Player"
 PLAYER_AVATAR_IMAGE = "focusken.png"
+
+_STARTING_PIECE_COUNTS: tuple[tuple[chess.PieceType, str, int], ...] = (
+    (chess.QUEEN, "Q", 1),
+    (chess.ROOK, "R", 2),
+    (chess.BISHOP, "B", 2),
+    (chess.KNIGHT, "N", 2),
+    (chess.PAWN, "P", 8),
+)
+
+_MOVE_QUALITY_META: tuple[tuple[str, str, tuple[int, int, int]], ...] = (
+    ("PLAYER_BRILLIANT", "Brilliant", (36, 188, 158)),
+    ("PLAYER_GREAT", "Great", (84, 152, 214)),
+    ("PLAYER_BEST", "Best", (129, 182, 76)),
+    ("PLAYER_GOOD", "Good", (136, 168, 118)),
+    ("PLAYER_DUBIOUS", "Inaccuracy", (218, 162, 38)),
+    ("PLAYER_MISTAKE", "Mistake", (224, 130, 46)),
+    ("PLAYER_BLUNDER", "Blunder", (206, 64, 58)),
+)
+_MOVE_QUALITY_RIMS: dict[str, tuple[int, int, int]] = {
+    "PLAYER_BRILLIANT": (90, 224, 198),
+    "PLAYER_GREAT": (136, 190, 238),
+    "PLAYER_BEST": (168, 214, 120),
+    "PLAYER_GOOD": (172, 200, 156),
+    "PLAYER_DUBIOUS": (242, 198, 96),
+    "PLAYER_MISTAKE": (244, 168, 96),
+    "PLAYER_BLUNDER": (234, 116, 110),
+}
+_MOVE_QUALITY_COLORS: dict[str, tuple[int, int, int]] = {
+    key: color for key, _, color in _MOVE_QUALITY_META
+}
+_MOVE_QUALITY_EXPLICIT_EVENTS: frozenset[str] = frozenset(
+    {
+        "PLAYER_BRILLIANT",
+        "PLAYER_GREAT",
+        "PLAYER_DUBIOUS",
+        "PLAYER_MISTAKE",
+        "PLAYER_BLUNDER",
+    }
+)
+
+
+def classify_summary_move(event: str | None, cp_loss: int) -> str:
+    """Map a ``PlayerMoveEvaluation`` into a post-game move-review category.
+
+    Preserves explicit judge accolades and errors verbatim (respecting the
+    engine's win-probability gating) and splits remaining sound moves into
+    ``PLAYER_BEST`` (within ``BEST_MOVE_TOLERANCE_CP``) or ``PLAYER_GOOD``.
+    """
+    if event in _MOVE_QUALITY_EXPLICIT_EVENTS:
+        return str(event)
+    if max(0, int(cp_loss)) <= BEST_MOVE_TOLERANCE_CP:
+        return "PLAYER_BEST"
+    return "PLAYER_GOOD"
+
+_SHORTCUT_ITEMS: tuple[tuple[str, str], ...] = (
+    ("Move piece", "Click / Drag"),
+    ("Queue premove", "Move on bot turn"),
+    ("Pick promotion (auto-queen on)", "Hold Alt"),
+    ("Arrows & square highlights", "Right-drag"),
+    ("Review previous / next move", "Left / Right"),
+    ("Jump to start / live board", "Home / End"),
+    ("Copy displayed FEN", "Ctrl + C"),
+    ("Mute / unmute all audio", "M"),
+    ("Toggle fullscreen", "F11"),
+    ("Toggle performance HUD", "F3"),
+    ("Cancel / close dialog", "Esc"),
+    ("Show or hide this guide", "F1"),
+)
+
+
+def compute_captured_pieces(
+    board: chess.Board,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return ``(captured_by_white, captured_by_black)`` ordered Q, R, B, N, P.
+
+    Counts compare the board against standard starting material and clamp each
+    piece type at zero so promotions never yield negative capture counts.
+    """
+    by_white: list[str] = []
+    by_black: list[str] = []
+    for piece_type, letter, start_count in _STARTING_PIECE_COUNTS:
+        missing_black = max(0, start_count - len(board.pieces(piece_type, chess.BLACK)))
+        missing_white = max(0, start_count - len(board.pieces(piece_type, chess.WHITE)))
+        if missing_black:
+            by_white.extend([letter] * missing_black)
+        if missing_white:
+            by_black.extend([letter] * missing_white)
+    return tuple(by_white), tuple(by_black)
+
+
+def copy_text_to_clipboard(text: str) -> bool:
+    """Copy UTF-8 text to the OS clipboard cleanly without flashing a console."""
+    try:
+        if hasattr(pygame, "scrap") and hasattr(pygame.scrap, "put_text"):
+            pygame.scrap.put_text(text)
+            return True
+    except (pygame.error, RuntimeError):
+        pass
+    if sys.platform == "win32" and os.environ.get("SDL_VIDEODRIVER") != "dummy":
+        try:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.run(
+                ["clip"],
+                input=text.encode("utf-16-le"),
+                check=True,
+                timeout=2.0,
+                creationflags=creationflags,
+            )
+            return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return False
 
 # ── Chess.com-inspired warm charcoal & green palette ─────────────────
 THEME_BG = (38, 36, 33)                 # #262421 main window canvas
@@ -357,7 +482,7 @@ DIALOG_CLOSE_ICON_SIZE = 20
 DIALOG_ENTRANCE_DURATION = 0.22
 DIALOG_ENTRANCE_SLIDE_PX = 16
 DIALOG_ENTRANCE_SCALE_START = 0.96
-DIALOG_OVERLAY_ALPHA = 158  # ~62% dim
+DIALOG_OVERLAY_ALPHA = 170  # ~67% dim for clear figure-ground separation
 
 DIALOG_CARD_BG = (44, 42, 39)            # #2C2A27 elevated warm charcoal
 DIALOG_CARD_BORDER = (80, 76, 71)        # #504C47 subtle card outline
@@ -812,11 +937,28 @@ class GameScreen(BaseScreen):
         premove_enabled: bool = True,
         sound_manager: SoundManager | None = None,
         defer_greeting: bool = False,
+        *,
+        settings: dict[str, object] | None = None,
+        on_time_control_changed: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(screen)
         self._scale = min(self.width / 1280, self.height / 720)
         self._layout_scale = max(self._scale, min(self.height / 720, 1.2))
-        self._premove_enabled = bool(premove_enabled)
+        resolved_settings = normalize_user_settings(
+            settings if settings is not None else DEFAULT_USER_SETTINGS
+        )
+        if settings is None:
+            resolved_settings["premove_enabled"] = bool(premove_enabled)
+        self._premove_enabled = bool(resolved_settings["premove_enabled"])
+        self._player_name: str = sanitize_player_name(resolved_settings["player_name"])
+        self._board_theme: str = str(resolved_settings["board_theme"])
+        self._show_legal_moves: bool = bool(resolved_settings["show_legal_moves"])
+        self._show_coordinates: bool = bool(resolved_settings["show_coordinates"])
+        self._auto_queen: bool = bool(resolved_settings["auto_queen"])
+        self._confirm_actions: bool = bool(resolved_settings["confirm_actions"])
+        self._voice_mode: str = str(resolved_settings["voice_mode"])
+        self._low_time_warning: bool = bool(resolved_settings["low_time_warning"])
+        self._on_time_control_changed = on_time_control_changed
         self._sound_manager: SoundManager = (
             sound_manager if sound_manager is not None else SoundManager()
         )
@@ -830,6 +972,16 @@ class GameScreen(BaseScreen):
             DEFAULT_TIME_CONTROL_LABEL
         ]
         self._selected_time_control = DEFAULT_TIME_CONTROL_LABEL
+        if settings is not None:
+            saved_tc = str(resolved_settings.get("last_time_control", "")).strip()
+            if saved_tc.lower() in ("no timer", "untimed", "none"):
+                self._selected_preset = None
+                self._selected_time_control = "No Timer"
+            else:
+                saved_preset = resolve_time_control_preset(saved_tc)
+                if saved_preset is not None:
+                    self._selected_preset = saved_preset
+                    self._selected_time_control = saved_preset.label
         self._selected_side = "Random"
         self._game_started = False
 
@@ -859,8 +1011,10 @@ class GameScreen(BaseScreen):
             self._bot_id,
             reduced_motion=self._reduced_motion,
             is_audio_playing=self._sound_manager.is_voice_playing,
-            play_audio=lambda line, bid: self._sound_manager.play_voice(
-                bid, line.id, explicit_audio=line.audio
+            play_audio=lambda line, bid: (
+                self._sound_manager.play_voice(bid, line.id, explicit_audio=line.audio)
+                if self._voice_mode == "voice_and_text"
+                else False
             ),
             stop_audio=self._sound_manager.stop_voice,
         )
@@ -884,6 +1038,32 @@ class GameScreen(BaseScreen):
         self._pending_bot_move_speech: tuple[int, MoveInfo, int] | None = None
         self._pending_endgame_speech_event: str | None = None
         self._endgame_speech_fired: bool = False
+        self._evaluated_plies: set[int] = set()
+        self._ply_quality: dict[int, str] = {}
+        self._move_quality_counts: dict[str, int] = {k: 0 for k, _, _ in _MOVE_QUALITY_META}
+        self._last_low_time_sec: int | None = None
+        self._captured_cache: tuple[str, tuple[str, ...], tuple[str, ...]] = ("", (), ())
+        self._sidebar_show_summary: bool = False
+        self._sidebar_show_pgn: bool = False
+        self._can_show_analysis: bool = False
+        self._analysis_state: str = "idle"  # "idle" | "analyzing" | "revealed"
+        self._analysis_expand_t: float = 0.0
+        self._analysis_scan_t: float = 0.0
+        self._analysis_reveal_t: float = 0.0
+        self._target_summary_h: int = 0
+        self._summary_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self._summary_hide_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self._analyze_bar_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self._pgn_bar_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self._moves_list_h: int = 80
+        self._sidebar_copy_timer: float = 0.0
+        self._sidebar_save_timer: float = 0.0
+        self._dialog_card_bg_cache: dict[tuple[int, int, int, str], pygame.Surface] = {}
+        self._avatar_ring_cache: dict[tuple[int, tuple[int, int, int], int, bool], pygame.Surface] = {}
+        self._quality_badge_cache: dict[tuple[str, int], pygame.Surface] = {}
+        self._show_shortcuts_modal: bool = False
+        self._shortcuts_card_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self._shortcuts_close_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
         self._current_eco = ""
         self._current_opening = "Starting Position"
         self._cached_material_diff: int = 0
@@ -935,7 +1115,11 @@ class GameScreen(BaseScreen):
             self._board_area.width,
             self._board_area.height,
             self._scale,
+            theme=self._board_theme,
             square_scale=0.102,
+            show_legal_moves=self._show_legal_moves,
+            show_coordinates=self._show_coordinates,
+            auto_queen=self._auto_queen,
         )
         self._board.attach_game(self._game, flipped=False)
         # ── fonts ─────────────────────────────────────────────────────
@@ -1163,14 +1347,14 @@ class GameScreen(BaseScreen):
         action_icon_size = max(16, int(19 * self._scale))
         self._action_icons: dict[str, pygame.Surface] = {
             "resign": self._load_action_icon("resign.png", action_icon_size, _TEXT),
-            "newgame": self._load_action_icon("newgame", action_icon_size, _TEXT),
-            "restart": self._load_action_icon("restart.jpg", action_icon_size, (255, 255, 255)),
+            "newgame": self._make_replay_icon(max(15, round(17 * self._scale)), (232, 227, 219)),
+            "restart": self._make_replay_icon(max(15, round(17 * self._scale)), (248, 250, 245)),
         }
         self._bar_opp_label = self._font_bar.render(
             f"{self._opponent_name} ({self._opponent_elo})", True, THEME_TEXT
         )
         self._bar_player_label = self._font_bar.render(
-            PLAYER_USERNAME, True, THEME_TEXT
+            self._player_name, True, THEME_TEXT
         )
 
         # ── setup controls (Modern Dark-Emerald Time Control selector) ─
@@ -1475,42 +1659,29 @@ class GameScreen(BaseScreen):
             content_left, footer_top, content_width, footer_h
         )
 
-        # Unified matte 4-segment review navigation dock (|<  <  >  >|)
-        review_h = max(36, round(40 * self._scale))
-        review_gap = max(8, round(10 * self._scale))
-        review_top = footer_top - max(7, round(9 * self._scale)) - review_h
-        self._review_bar_rect = pygame.Rect(
-            content_left, review_top, content_width, review_h
-        )
-        dock_pad = max(3, round(4 * self._scale))
-        nav_keys = ("first", "prev", "next", "last")
-        nav_gap = max(3, round(4 * self._scale))
-        inner_w = max(40, content_width - dock_pad * 2)
-        inner_h = max(24, review_h - dock_pad * 2)
-        nav_w = max(20, (inner_w - nav_gap * (len(nav_keys) - 1)) // len(nav_keys))
-        nav_total_w = nav_w * len(nav_keys) + nav_gap * (len(nav_keys) - 1)
-        nav_left = content_left + (content_width - nav_total_w) // 2
-        nav_top = review_top + dock_pad
-        self._review_buttons: dict[str, Button] = {}
-        for idx, key in enumerate(nav_keys):
-            rect = pygame.Rect(
-                nav_left + idx * (nav_w + nav_gap),
-                nav_top,
-                nav_w,
-                inner_h,
-            )
-            self._review_buttons[key] = self._make_control_button(rect, color=REV_BTN_BG)
-
-        moves_top = self._opening_rect.bottom + max(8, round(10 * self._scale))
-        moves_bottom = review_top - review_gap
-        self._moves_rect = pygame.Rect(
-            content_left,
-            moves_top,
-            content_width,
-            max(80, moves_bottom - moves_top),
-        )
+        self._sb_content_left = content_left
+        self._sb_content_width = content_width
+        self._sb_footer_top = footer_top
         self._moves_pad_y = max(6, round(8 * self._scale))
         self._move_row_h = max(26, round(32 * self._scale))
+        self._font_summary_hdr = _load_tc_font(max(11, round(12.5 * self._scale)), "semibold")
+        self._font_summary_lbl = _load_tc_font(max(10, round(12 * self._scale)), "regular")
+        self._font_summary_num = _load_tc_font(max(10, round(12 * self._scale)), "bold")
+        self._font_pgn_btn = _load_tc_font(max(11, round(12.5 * self._scale)), "semibold")
+        self._review_buttons: dict[str, Button] = {}
+        self._btn_analyze = self._make_control_button(
+            pygame.Rect(content_left, footer_top, max(40, content_width), 36),
+            color=(122, 160, 90),
+        )
+        self._btn_sidebar_copy_pgn = self._make_control_button(
+            pygame.Rect(content_left, footer_top, max(40, content_width // 2), 32),
+            color=REV_BTN_BG,
+        )
+        self._btn_sidebar_save_pgn = self._make_control_button(
+            pygame.Rect(content_left, footer_top, max(40, content_width // 2), 32),
+            color=REV_BTN_BG,
+        )
+        self._sync_started_panel_layout(auto_scroll=False)
 
         # Lower control button (Resign / New Game when match ends)
         self._btn_resign = self._make_control_button(
@@ -1524,14 +1695,134 @@ class GameScreen(BaseScreen):
 
         # Trigger greeting only AFTER the entire screen & assets are ready
         # (when defer_greeting=True, App calls on_transition_complete() once fade-in finishes).
-        if not self._defer_greeting:
+        if not self._defer_greeting and self._voice_mode != "off":
             self._speech.show_setup_greeting(fallback_text=self._opponent_tagline)
 
     def on_transition_complete(self) -> None:
         """Start setup greeting bubble & voice once the screen has smoothly faded into view."""
         if self._setup_greeting_pending and not self._game_started:
             self._setup_greeting_pending = False
-            self._speech.show_setup_greeting(fallback_text=self._opponent_tagline)
+            if self._voice_mode != "off":
+                self._speech.show_setup_greeting(fallback_text=self._opponent_tagline)
+
+    def apply_settings(self, settings: dict[str, object]) -> None:
+        """Apply updated user settings immediately to this live or setup GameScreen."""
+        normalized = normalize_user_settings(settings)
+        new_name = sanitize_player_name(normalized["player_name"])
+        if new_name != self._player_name:
+            self._player_name = new_name
+            self._bar_player_label = self._font_bar.render(
+                self._player_name, True, THEME_TEXT
+            )
+        self._board_theme = str(normalized["board_theme"])
+        self._board.set_theme(self._board_theme)
+        self._show_legal_moves = bool(normalized["show_legal_moves"])
+        self._board.set_show_legal_moves(self._show_legal_moves)
+        self._show_coordinates = bool(normalized["show_coordinates"])
+        self._board.set_show_coordinates(self._show_coordinates)
+        self._auto_queen = bool(normalized["auto_queen"])
+        self._board.set_auto_queen(self._auto_queen)
+        self._confirm_actions = bool(normalized["confirm_actions"])
+        if not self._confirm_actions:
+            self._close_resign_confirm(immediate=True)
+            self._close_restart_confirm(immediate=True)
+        self._low_time_warning = bool(normalized["low_time_warning"])
+        self.set_premove_enabled(bool(normalized["premove_enabled"]))
+
+        new_voice_mode = str(normalized["voice_mode"])
+        if new_voice_mode != self._voice_mode:
+            self._voice_mode = new_voice_mode
+            if new_voice_mode == "off":
+                self._speech.dismiss_immediately()
+                self._sound_manager.stop_voice()
+                self._chat_text = ""
+                self._last_bubble_msg = ""
+            elif new_voice_mode == "text_only":
+                self._sound_manager.stop_voice()
+
+    def detach_live_state(self) -> dict[str, object]:
+        """Extract match, clock, history, and running bot worker for a display resize."""
+        state: dict[str, object] = {
+            "game": self._game,
+            "clock": self._clock,
+            "game_started": self._game_started,
+            "selected_side": self._selected_side,
+            "resolved_side": self._resolved_side,
+            "player_color": self._player_color,
+            "selected_time_control": self._selected_time_control,
+            "selected_preset": self._selected_preset,
+            "bot": self._bot,
+            "bot_worker": self._bot_worker,
+            "match_generation": self._match_generation,
+            "pending_requests": deque(self._pending_requests),
+            "result_text": self._result_text,
+            "show_endgame_popup": self._show_endgame_popup,
+            "pending_endgame_popup": self._pending_endgame_popup,
+            "endgame_speech_fired": self._endgame_speech_fired,
+            "player_move_count": self._player_move_count,
+            "evaluated_plies": set(self._evaluated_plies),
+            "ply_quality": dict(self._ply_quality),
+            "move_quality_counts": dict(self._move_quality_counts),
+            "analysis_state": self._analysis_state,
+            "analysis_expand_t": self._analysis_expand_t,
+            "analysis_scan_t": self._analysis_scan_t,
+            "analysis_reveal_t": self._analysis_reveal_t,
+            "review_ply": self._review_ply,
+            "last_low_time_sec": self._last_low_time_sec,
+            "premove_queue": list(self._board._premove_queue),
+            "flipped": self._board._flipped,
+        }
+        # Hand off ownership of the worker so close() on the old instance keeps it alive
+        self._bot = None
+        self._bot_worker = None
+        self._pending_requests.clear()
+        return state
+
+    def restore_live_state(self, state: dict[str, object]) -> None:
+        """Restore detached match state onto a freshly scaled GameScreen instance."""
+        self._setup_greeting_pending = False
+        self._game = state["game"]  # type: ignore[assignment]
+        self._clock = state["clock"]  # type: ignore[assignment]
+        self._game_started = bool(state["game_started"])
+        self._selected_side = str(state["selected_side"])
+        self._resolved_side = str(state["resolved_side"])
+        self._player_color = state["player_color"]  # type: ignore[assignment]
+        self._selected_time_control = str(state["selected_time_control"])
+        self._selected_preset = state["selected_preset"]  # type: ignore[assignment]
+        self._bot = state["bot"]  # type: ignore[assignment]
+        self._bot_worker = state["bot_worker"]  # type: ignore[assignment]
+        self._match_generation = int(state["match_generation"])
+        self._pending_requests = deque(state["pending_requests"])  # type: ignore[arg-type]
+        self._result_text = state["result_text"]  # type: ignore[assignment]
+        self._show_endgame_popup = bool(state["show_endgame_popup"])
+        self._pending_endgame_popup = bool(state["pending_endgame_popup"])
+        self._endgame_speech_fired = bool(state["endgame_speech_fired"])
+        self._player_move_count = int(state["player_move_count"])
+        self._evaluated_plies = set(state["evaluated_plies"])  # type: ignore[arg-type]
+        self._ply_quality = dict(state.get("ply_quality", {}))  # type: ignore[arg-type]
+        self._move_quality_counts = dict(state["move_quality_counts"])  # type: ignore[arg-type]
+        self._analysis_state = str(state.get("analysis_state", "idle"))
+        self._analysis_expand_t = float(state.get("analysis_expand_t", 0.0))
+        self._analysis_scan_t = float(state.get("analysis_scan_t", 0.0))
+        self._analysis_reveal_t = float(state.get("analysis_reveal_t", 0.0))
+        self._last_low_time_sec = state["last_low_time_sec"]  # type: ignore[assignment]
+        self._board.attach_game(self._game, flipped=bool(state["flipped"]))
+        self._board._premove_queue = list(state["premove_queue"])  # type: ignore[arg-type]
+        if self._game_started:
+            self._menu.set_actions(
+                ENDED_MATCH_ACTIONS if self._game.is_game_over else MATCH_ACTIONS
+            )
+        else:
+            self._menu.set_actions(SETUP_ACTIONS)
+        self._refresh_choice_styles()
+        self._sync_started_panel_layout(auto_scroll=True)
+        self._sync_move_state(auto_scroll=True)
+        saved_review = state["review_ply"]
+        if saved_review is not None:
+            self.set_review_ply(int(saved_review), play_sound=False)
+        if self._show_endgame_popup:
+            self._build_endgame_dialog_layout()
+            self._popup_anim_elapsed = DIALOG_ENTRANCE_DURATION
 
     @classmethod
     def _load_avatar(cls, filename: str, size: int) -> pygame.Surface:
@@ -1768,6 +2059,8 @@ class GameScreen(BaseScreen):
         self._selected_preset = preset
         self._selected_time_control = "No Timer" if preset is None else preset.label
         self._refresh_choice_styles()
+        if self._on_time_control_changed is not None:
+            self._on_time_control_changed(self._selected_time_control)
 
     def _get_cached_text(
         self,
@@ -1838,6 +2131,36 @@ class GameScreen(BaseScreen):
 
     def handle_events(self, events: list[pygame.event.Event]) -> None:
         for event in events:
+            if event.type == pygame.KEYDOWN and event.key == pygame.K_F1:
+                self._show_shortcuts_modal = not self._show_shortcuts_modal
+                if self._show_shortcuts_modal:
+                    self._menu.is_open = False
+                    self._menu._open_anim = 0.0
+                    self._board.cancel_drag()
+                    self._board.cancel_annotation_drag()
+                continue
+
+            if self._show_shortcuts_modal:
+                if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+                    self._show_shortcuts_modal = False
+                elif event.type == pygame.MOUSEBUTTONDOWN and event.button in (1, 3):
+                    if (
+                        self._shortcuts_close_rect.collidepoint(event.pos)
+                        or not self._shortcuts_card_rect.collidepoint(event.pos)
+                    ):
+                        self._show_shortcuts_modal = False
+                continue
+
+            if (
+                event.type == pygame.KEYDOWN
+                and event.key == pygame.K_c
+                and bool(event.mod & pygame.KMOD_CTRL)
+            ):
+                fen = self.current_viewed_fen()
+                copied = copy_text_to_clipboard(fen)
+                self._show_notice("FEN copied" if copied else "Clipboard unavailable")
+                continue
+
             if event.type == pygame.KEYDOWN and event.key == pygame.K_m:
                 muted = self._sound_manager.toggle_mute()
                 self._show_notice("Sound muted" if muted else "Sound unmuted")
@@ -1946,6 +2269,10 @@ class GameScreen(BaseScreen):
         self._menu.update(dt)
         if self._notice_timer > 0:
             self._notice_timer = max(0.0, self._notice_timer - dt)
+        if self._sidebar_copy_timer > 0.0:
+            self._sidebar_copy_timer = max(0.0, self._sidebar_copy_timer - dt)
+        if self._sidebar_save_timer > 0.0:
+            self._sidebar_save_timer = max(0.0, self._sidebar_save_timer - dt)
 
         # Speech bubble state machine (appear -> 5s hold / audio finish -> roll left -> hidden)
         clamped_dt = min(max(0.0, dt), MAX_ANIMATION_DT)
@@ -2002,6 +2329,9 @@ class GameScreen(BaseScreen):
                 self._btn_popup_rematch,
                 self._btn_popup_bots,
                 self._btn_popup_close,
+                self._btn_analyze,
+                self._btn_sidebar_copy_pgn,
+                self._btn_sidebar_save_pgn,
                 *self._review_buttons.values(),
             ):
                 button.update(dt)
@@ -2023,6 +2353,9 @@ class GameScreen(BaseScreen):
             if self._pending_endgame_popup and not self._board.is_animating:
                 self._pending_endgame_popup = False
                 self._open_endgame_popup()
+            if self._game is not None and self._game.is_game_over:
+                self._poll_player_eval_results()
+                self._update_analysis_animation(clamped_dt)
             if self._show_endgame_popup and self._popup_anim_elapsed < DIALOG_ENTRANCE_DURATION:
                 clamped_dt = min(max(0.0, dt), MAX_ANIMATION_DT)
                 self._popup_anim_elapsed = min(
@@ -2063,9 +2396,21 @@ class GameScreen(BaseScreen):
             self._sound_manager.play("game_end")
             self._invalidate_pending_search()
             self._refresh_result()
+            return
+        if self._low_time_warning and self._game.turn_color == self._player_color:
+            rem = self._clock.remaining(self._player_color)
+            if 0.0 < rem <= _LOW_TIME_WARN_THRESHOLD:
+                whole = math.ceil(rem)
+                if self._last_low_time_sec is not None and whole < self._last_low_time_sec:
+                    self._sound_manager.play_low_time_tick()
+                self._last_low_time_sec = whole
+            elif rem > _LOW_TIME_WARN_THRESHOLD:
+                self._last_low_time_sec = int(_LOW_TIME_WARN_THRESHOLD) + 1
 
     def captures_escape(self) -> bool:
         """Esc cancels open dropdowns, premoves, promotion selector, annotations, or modals."""
+        if self._show_shortcuts_modal:
+            return True
         if not self._game_started:
             return self._time_dropdown_open or self._show_restart_confirm
         return (
@@ -2155,9 +2500,25 @@ class GameScreen(BaseScreen):
         self._pending_bot_move_speech = None
         self._pending_endgame_speech_event = None
         self._endgame_speech_fired = False
+        self._evaluated_plies.clear()
+        self._ply_quality.clear()
+        self._move_quality_counts = {k: 0 for k, _, _ in _MOVE_QUALITY_META}
+        self._analysis_state = "idle"
+        self._analysis_expand_t = 0.0
+        self._analysis_scan_t = 0.0
+        self._analysis_reveal_t = 0.0
+        self._sidebar_copy_timer = 0.0
+        self._sidebar_save_timer = 0.0
+        self._captured_cache = ("", (), ())
+        self._last_low_time_sec = (
+            math.ceil(self._selected_preset.base_seconds)
+            if self._selected_preset is not None and self._selected_preset.base_seconds > 0
+            else None
+        )
         self._review_ply = None
         self._hovered_move_ply = None
         self._menu.set_actions(MATCH_ACTIONS)
+        self._sync_started_panel_layout(auto_scroll=True)
         self._sync_move_state(auto_scroll=True)
         self._sound_manager.play("game_start")
         if self._player_color == chess.WHITE:
@@ -2208,31 +2569,234 @@ class GameScreen(BaseScreen):
         else:
             self._move_scroll_y = max(0, min(self._move_scroll_y, max_scroll))
 
+    @property
+    def analysis_state(self) -> str:
+        """Current post-game move review state: 'idle', 'analyzing', or 'revealed'."""
+        return self._analysis_state
+
+    def start_analysis(self) -> None:
+        """Open the post-game Move review panel with slide, scan, and stagger animations."""
+        if not (self._game_started and self._game is not None and self._game.is_game_over):
+            return
+        if not self._can_show_analysis:
+            return
+        self._show_endgame_popup = False
+        if self._reduced_motion:
+            self._analysis_state = "revealed"
+            self._analysis_expand_t = 1.0
+            self._analysis_scan_t = 1.0
+            self._analysis_reveal_t = 1.0
+        else:
+            self._analysis_state = "analyzing"
+            self._analysis_scan_t = 0.0
+            self._analysis_reveal_t = 0.0
+        self._sync_started_panel_layout(
+            auto_scroll=(self._move_scroll_y >= max(0, self._max_move_scroll() - 4))
+        )
+
+    def hide_analysis(self) -> None:
+        """Collapse the post-game Move review panel smoothly back to the Analyze trigger."""
+        self._analysis_state = "idle"
+        self._analysis_scan_t = 0.0
+        self._analysis_reveal_t = 0.0
+        if self._reduced_motion:
+            self._analysis_expand_t = 0.0
+            self._sync_started_panel_layout(auto_scroll=False)
+
+    def _update_analysis_animation(self, dt: float) -> None:
+        """Advance smooth drawer glide, scanning progress sweep, and staggered row cascade."""
+        if dt <= 0.0:
+            return
+        prev_expand = self._analysis_expand_t
+        was_at_bottom = self._move_scroll_y >= max(0, self._max_move_scroll() - 4)
+        if self._analysis_state == "idle":
+            if self._analysis_expand_t > 0.0:
+                self._analysis_expand_t = max(
+                    0.0,
+                    self._analysis_expand_t - dt / max(0.05, _ANALYSIS_EXPAND_DURATION * 0.8),
+                )
+        elif self._analysis_state == "analyzing":
+            self._analysis_expand_t = min(
+                1.0, self._analysis_expand_t + dt / max(0.05, _ANALYSIS_EXPAND_DURATION)
+            )
+            self._analysis_scan_t = min(
+                1.0, self._analysis_scan_t + dt / max(0.05, _ANALYSIS_SCAN_DURATION)
+            )
+            if self._analysis_expand_t >= 1.0 and self._analysis_scan_t >= 1.0:
+                self._analysis_state = "revealed"
+                self._analysis_reveal_t = 0.0
+        elif self._analysis_state == "revealed":
+            if self._analysis_expand_t < 1.0:
+                self._analysis_expand_t = min(
+                    1.0, self._analysis_expand_t + dt / max(0.05, _ANALYSIS_EXPAND_DURATION)
+                )
+            if self._analysis_reveal_t < 1.0:
+                self._analysis_reveal_t = min(
+                    1.0, self._analysis_reveal_t + dt / max(0.05, _ANALYSIS_REVEAL_DURATION)
+                )
+        if self._analysis_expand_t != prev_expand:
+            self._sync_started_panel_layout(auto_scroll=was_at_bottom)
+
+    def _sync_started_panel_layout(self, *, auto_scroll: bool = False) -> None:
+        """Compute notation board, animated post-game Move review, Analyze bar, nav, and PGN dock."""
+        content_left = self._sb_content_left
+        content_width = self._sb_content_width
+        footer_top = self._sb_footer_top
+        s = self._scale
+        dock_pad = max(3, round(4 * s))
+        nav_gap = max(3, round(4 * s))
+        review_h = max(36, round(40 * s))
+        review_gap = max(8, round(10 * s))
+        bar_gap = max(6, round(8 * s))
+        is_over = bool(
+            self._game_started and self._game is not None and self._game.is_game_over
+        )
+        self._sidebar_show_pgn = is_over and self._sidebar_rect.height >= 420
+        cursor_bottom = footer_top - max(7, round(9 * s))
+
+        if self._sidebar_show_pgn:
+            pgn_h = max(34, round(37 * s))
+            pgn_top = cursor_bottom - pgn_h
+            self._pgn_bar_rect = pygame.Rect(content_left, pgn_top, content_width, pgn_h)
+            inner_pw = max(40, content_width - dock_pad * 2)
+            inner_ph = max(22, pgn_h - dock_pad * 2)
+            half_w = (inner_pw - nav_gap) // 2
+            self._btn_sidebar_copy_pgn.base_rect = pygame.Rect(
+                content_left + dock_pad, pgn_top + dock_pad, half_w, inner_ph
+            )
+            self._btn_sidebar_save_pgn.base_rect = pygame.Rect(
+                content_left + dock_pad + half_w + nav_gap,
+                pgn_top + dock_pad,
+                inner_pw - half_w - nav_gap,
+                inner_ph,
+            )
+            cursor_bottom = pgn_top - bar_gap
+        else:
+            self._pgn_bar_rect = pygame.Rect(0, 0, 0, 0)
+
+        moves_top = self._opening_rect.bottom + max(8, round(10 * s))
+        full_box_h = max(80, (cursor_bottom - review_h - review_gap) - moves_top)
+        has_brilliant = self._move_quality_counts.get("PLAYER_BRILLIANT", 0) > 0
+        summary_rows = 4 if has_brilliant else 3
+        row_h = max(23, round(26 * s))
+        hdr_h = self._font_summary_hdr.get_linesize()
+        pad_top = max(9, round(11 * s))
+        pad_bot = max(9, round(11 * s))
+        hdr_gap = max(6, round(8 * s))
+        target_summary_h = pad_top + hdr_h + hdr_gap + summary_rows * row_h + pad_bot
+        compact_w = content_width < 200
+        min_list_h = max(78, self._move_row_h * 3)
+        self._can_show_analysis = bool(
+            is_over and not compact_w and (full_box_h - target_summary_h) >= min_list_h
+        )
+        self._target_summary_h = target_summary_h if self._can_show_analysis else 0
+        self._summary_row_h = row_h
+        self._summary_pad_top = pad_top
+        self._summary_hdr_gap = hdr_gap
+
+        expand_eased = (
+            ease_progress(self._analysis_expand_t, "ease_out_cubic")
+            if self._can_show_analysis
+            else 0.0
+        )
+        full_analyze_h = max(35, round(38 * s))
+        cur_analyze_h = (
+            round(full_analyze_h * (1.0 - expand_eased)) if self._can_show_analysis else 0
+        )
+        cur_analyze_gap = round(bar_gap * (1.0 - expand_eased)) if cur_analyze_h > 0 else 0
+        if cur_analyze_h > 0:
+            analyze_top = cursor_bottom - cur_analyze_h
+            self._analyze_bar_rect = pygame.Rect(
+                content_left, analyze_top, content_width, cur_analyze_h
+            )
+            self._btn_analyze.base_rect = self._analyze_bar_rect.copy()
+            cursor_bottom = analyze_top - cur_analyze_gap
+        else:
+            self._analyze_bar_rect = pygame.Rect(0, 0, 0, 0)
+            self._btn_analyze.base_rect = pygame.Rect(0, 0, 0, 0)
+
+        review_top = cursor_bottom - review_h
+        self._review_bar_rect = pygame.Rect(content_left, review_top, content_width, review_h)
+        nav_keys = ("first", "prev", "next", "last")
+        inner_w = max(40, content_width - dock_pad * 2)
+        inner_h = max(24, review_h - dock_pad * 2)
+        nav_w = max(20, (inner_w - nav_gap * (len(nav_keys) - 1)) // len(nav_keys))
+        nav_total_w = nav_w * len(nav_keys) + nav_gap * (len(nav_keys) - 1)
+        nav_left = content_left + (content_width - nav_total_w) // 2
+        nav_top = review_top + dock_pad
+        for idx, key in enumerate(nav_keys):
+            rect = pygame.Rect(
+                nav_left + idx * (nav_w + nav_gap),
+                nav_top,
+                nav_w,
+                inner_h,
+            )
+            if key in self._review_buttons:
+                self._review_buttons[key].base_rect = rect
+            else:
+                self._review_buttons[key] = self._make_control_button(rect, color=REV_BTN_BG)
+
+        moves_bottom = review_top - review_gap
+        total_box_h = max(80, moves_bottom - moves_top)
+        self._moves_rect = pygame.Rect(content_left, moves_top, content_width, total_box_h)
+
+        cur_summary_h = round(target_summary_h * expand_eased) if self._can_show_analysis else 0
+        if cur_summary_h > 2:
+            self._sidebar_show_summary = True
+            self._moves_list_h = max(40, total_box_h - cur_summary_h)
+            self._summary_rect = pygame.Rect(
+                self._moves_rect.left,
+                self._moves_rect.top + self._moves_list_h,
+                self._moves_rect.width,
+                total_box_h - self._moves_list_h,
+            )
+            pad_x = max(11, round(14 * s))
+            hide_w, hide_h = self._font_summary_lbl.size("Hide")
+            self._summary_hide_rect = pygame.Rect(
+                self._summary_rect.right - pad_x - hide_w - 6,
+                self._summary_rect.top + pad_top - 4,
+                hide_w + 12,
+                max(hdr_h, hide_h) + 8,
+            )
+        else:
+            self._sidebar_show_summary = False
+            self._moves_list_h = total_box_h
+            self._summary_rect = pygame.Rect(0, 0, 0, 0)
+            self._summary_hide_rect = pygame.Rect(0, 0, 0, 0)
+
+        max_scroll = self._max_move_scroll()
+        if auto_scroll:
+            self._move_scroll_y = max_scroll
+        else:
+            self._move_scroll_y = max(0, min(self._move_scroll_y, max_scroll))
+
     def _max_move_scroll(self) -> int:
         if self._game is None:
             return 0
         num_rows = (len(self._game.san_moves) + 1) // 2
         total_height = num_rows * self._move_row_h + self._moves_pad_y * 2
-        return max(0, total_height - self._moves_rect.height)
+        return max(0, total_height - self._moves_list_h)
 
     def _open_endgame_popup(self) -> None:
         """Open the Game Over dialog, start its entrance animation, and fire endgame speech."""
         self._board.cancel_annotation_drag()
+        self._build_endgame_dialog_layout()
         self._show_endgame_popup = True
         self._popup_anim_elapsed = 0.0
         event = self._pending_endgame_speech_event
         self._pending_endgame_speech_event = None
         if event is not None and not self._endgame_speech_fired:
             self._endgame_speech_fired = True
-            fired = self._speech.trigger_event(
-                event,
-                auto_dismiss=False,
-                bypass_cooldown=True,
-                visible_duration=BUBBLE_VISIBLE_DURATION,
-            )
-            if fired is not None:
-                self._chat_text = fired.text
-                self._last_bubble_msg = fired.text
+            if self._voice_mode != "off":
+                fired = self._speech.trigger_event(
+                    event,
+                    auto_dismiss=False,
+                    bypass_cooldown=True,
+                    visible_duration=BUBBLE_VISIBLE_DURATION,
+                )
+                if fired is not None:
+                    self._chat_text = fired.text
+                    self._last_bubble_msg = fired.text
 
     @property
     def popup_entrance_progress(self) -> float:
@@ -2274,6 +2838,7 @@ class GameScreen(BaseScreen):
             self._board.clear_selection()
             self._board.clear_premove()
             self._menu.set_actions(ENDED_MATCH_ACTIONS)
+            self._sync_started_panel_layout(auto_scroll=True)
 
     def _describe_outcome(self, outcome: GameOutcome) -> str:
         if outcome.winner is None:
@@ -2310,7 +2875,7 @@ class GameScreen(BaseScreen):
         self, info: MoveInfo, *, move_ply: int | None = None
     ) -> None:
         """Trigger board-event speech ONLY for the bot's own non-ending moves."""
-        if info.is_checkmate or self._game is None or self._game.is_game_over:
+        if self._voice_mode == "off" or info.is_checkmate or self._game is None or self._game.is_game_over:
             return
         bot_color_name = "black" if self._player_color == chess.WHITE else "white"
         if info.color != bot_color_name:
@@ -2343,14 +2908,22 @@ class GameScreen(BaseScreen):
     # ------------------------------------------------------------------
 
     def _handle_menu_action(self, action: str) -> None:
-        if action == "restart":
-            self._open_restart_confirm()
+        if action == "settings":
+            self.next_screen = "settings"
+        elif action == "restart":
+            if self._confirm_actions:
+                self._open_restart_confirm()
+            else:
+                self._confirm_restart()
         elif action == "opponent_select":
             self.next_screen = "opponent_select"
         elif action == "dashboard":
             self.next_screen = "dashboard"
         elif action == "resign":
-            self._open_resign_confirm()
+            if self._confirm_actions:
+                self._open_resign_confirm()
+            else:
+                self._resign()
         elif action == "offer_draw":
             self._offer_draw()
 
@@ -2637,15 +3210,21 @@ class GameScreen(BaseScreen):
 
     def _handle_sidebar_match_event(self, event: pygame.event.Event) -> bool:
         scroll_step = max(24, self._move_row_h)
+        list_rect = pygame.Rect(
+            self._moves_rect.left,
+            self._moves_rect.top,
+            self._moves_rect.width,
+            self._moves_list_h,
+        )
         if event.type == pygame.MOUSEWHEEL:
-            if self._moves_rect.collidepoint(pygame.mouse.get_pos()):
+            if list_rect.collidepoint(pygame.mouse.get_pos()):
                 self._move_scroll_y = max(
                     0,
                     min(self._move_scroll_y - event.y * scroll_step, self._max_move_scroll()),
                 )
                 return True
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button in (4, 5):
-            if self._moves_rect.collidepoint(event.pos):
+            if list_rect.collidepoint(event.pos):
                 delta = -scroll_step if event.button == 4 else scroll_step
                 self._move_scroll_y = max(
                     0,
@@ -2673,11 +3252,50 @@ class GameScreen(BaseScreen):
                     self.exit_review()
                 return True
 
+        if (
+            self._analysis_state == "revealed"
+            and event.type == pygame.MOUSEBUTTONDOWN
+            and event.button == 1
+            and self._summary_hide_rect.collidepoint(event.pos)
+        ):
+            self.hide_analysis()
+            return True
+
+        if (
+            self._can_show_analysis
+            and self._analysis_state == "idle"
+            and self._analyze_bar_rect.height >= 16
+            and self._btn_analyze.handle_event(event)
+        ):
+            self.start_analysis()
+            return True
+
+        if self._sidebar_show_pgn:
+            if self._btn_sidebar_copy_pgn.handle_event(event):
+                copied = copy_text_to_clipboard(self.export_pgn())
+                if copied:
+                    self._sidebar_copy_timer = 1.8
+                    self._show_notice("PGN copied")
+                else:
+                    self._show_notice("Clipboard unavailable")
+                return True
+            if self._btn_sidebar_save_pgn.handle_event(event):
+                try:
+                    saved = self.save_pgn_to_disk()
+                    self._sidebar_save_timer = 1.8
+                    self._show_notice(f"Saved {saved.name}")
+                except OSError as exc:
+                    logger.warning("Failed to save PGN: %s", exc)
+                    self._show_notice("Could not save PGN")
+                return True
+
         if self._btn_resign.handle_event(event):
             if self._game is not None and self._game.is_game_over:
                 self._begin_new_game()
-            else:
+            elif self._confirm_actions:
                 self._open_resign_confirm()
+            else:
+                self._resign()
             return True
         return False
 
@@ -2775,7 +3393,7 @@ class GameScreen(BaseScreen):
         pair_idx = ply // 2
         row_top_content = self._moves_pad_y + pair_idx * self._move_row_h
         row_bot_content = row_top_content + self._move_row_h
-        view_h = self._moves_rect.height
+        view_h = self._moves_list_h
         if row_top_content < self._move_scroll_y:
             self._move_scroll_y = max(0, row_top_content - self._moves_pad_y)
         elif row_bot_content > self._move_scroll_y + view_h:
@@ -2814,14 +3432,20 @@ class GameScreen(BaseScreen):
 
     def _ply_at_pos(self, pos: tuple[int, int]) -> int | None:
         """Return the clickable ply index under screen coordinate *pos*, or None."""
-        if self._game is None or not self._moves_rect.inflate(-2, -2).collidepoint(pos):
+        list_rect = pygame.Rect(
+            self._moves_rect.left,
+            self._moves_rect.top,
+            self._moves_rect.width,
+            self._moves_list_h,
+        )
+        if self._game is None or not list_rect.inflate(-2, -2).collidepoint(pos):
             return None
         total = len(self._game.san_moves)
         if total == 0:
             return None
         for ply in range(total):
             cell = self._move_cell_rect(ply)
-            if cell.bottom < self._moves_rect.top or cell.top > self._moves_rect.bottom:
+            if cell.bottom < list_rect.top or cell.top > list_rect.bottom:
                 continue
             if cell.collidepoint(pos):
                 return ply
@@ -2940,6 +3564,18 @@ class GameScreen(BaseScreen):
         else:
             self._board.clear_selection()
         self._player_move_count += 1
+        if self._game.is_game_over and info.is_checkmate:
+            self._record_player_move_eval(
+                PlayerMoveEvaluation(
+                    generation=self._match_generation,
+                    move_ply=len(self._game.move_history),
+                    player_move_number=self._player_move_count,
+                    event=None,
+                    cp_loss=0,
+                    move_uci=info.uci,
+                    board_before_fen=board_before.fen(),
+                )
+            )
         if not self._game.is_game_over:
             self._pending_player_eval_ctx = {
                 "generation": self._match_generation,
@@ -3000,6 +3636,44 @@ class GameScreen(BaseScreen):
             return False
         return True
 
+    def _eval_belongs_to_current_game(self, res: object) -> bool:
+        """Return True if *res* evaluates a real ply in the current match (even after fast bot reply)."""
+        if (
+            self._game is None
+            or getattr(res, "generation", None) != self._match_generation
+        ):
+            return False
+        history = self._game.move_history
+        move_ply = getattr(res, "move_ply", -1)
+        if not isinstance(move_ply, int) or move_ply <= 0 or move_ply > len(history):
+            return False
+        move_info = history[move_ply - 1]
+        res_uci = str(getattr(res, "move_uci", "") or "")
+        if res_uci and move_info.uci != res_uci:
+            return False
+        res_fen = str(getattr(res, "board_before_fen", "") or "")
+        if res_fen and move_info.fen_before and move_info.fen_before != res_fen:
+            return False
+        return True
+
+    def _record_player_move_eval(self, evaluation: PlayerMoveEvaluation) -> None:
+        """Record a non-stale player move evaluation once per ply for the sidebar move review."""
+        ply = int(evaluation.move_ply)
+        if ply in self._evaluated_plies:
+            return
+        self._evaluated_plies.add(ply)
+        bucket = classify_summary_move(evaluation.event, evaluation.cp_loss)
+        had_brilliant = self._move_quality_counts.get("PLAYER_BRILLIANT", 0) > 0
+        self._move_quality_counts[bucket] = self._move_quality_counts.get(bucket, 0) + 1
+        self._ply_quality[ply] = bucket
+        if (
+            bucket == "PLAYER_BRILLIANT"
+            and not had_brilliant
+            and self._game is not None
+            and self._game.is_game_over
+        ):
+            self._sync_started_panel_layout(auto_scroll=False)
+
     def _poll_player_eval_results(self) -> None:
         """Drain background move-quality evaluations and fire reaction once player slide ends."""
         if self._bot_worker is not None:
@@ -3009,6 +3683,8 @@ class GameScreen(BaseScreen):
                     res = poll_fn()
                     if res is None:
                         break
+                    if self._eval_belongs_to_current_game(res):
+                        self._record_player_move_eval(res)
                     if self._eval_matches_current_move(res):
                         self._pending_player_eval_result = res
 
@@ -3017,7 +3693,10 @@ class GameScreen(BaseScreen):
         if pending is None or self._board.is_animating:
             return
         self._pending_player_eval_result = None
-        if not self._eval_matches_current_move(pending) or pending.event is None:
+        if not self._eval_matches_current_move(pending):
+            return
+        self._record_player_move_eval(pending)
+        if pending.event is None or self._voice_mode == "off":
             return
         fired = self._speech.trigger_event(
             pending.event,
@@ -3210,6 +3889,8 @@ class GameScreen(BaseScreen):
             and not self._menu.is_open
         ):
             self._draw_endgame_popup()
+        if self._show_shortcuts_modal:
+            self._draw_shortcuts_modal()
 
     def _draw_player_bars(self) -> None:
         """Draw the Top Opponent Bar and Bottom Player Bar aligned to the board."""
@@ -3243,10 +3924,35 @@ class GameScreen(BaseScreen):
         self.screen.blit(self._bar_flag_image, top_flag_rect)
         cursor_x = top_flag_rect.right + gap
 
+        clock_reserve = 0
+        if self._game_started and self._clock.is_timed:
+            clock_reserve = max(int(96 * self._scale), int(108 * self._scale)) + gap
+        top_max_x = board_rect.right - clock_reserve
+        if self._bot_thinking:
+            top_max_x -= max(78, int(92 * self._scale))
+
+        cap_by_white, cap_by_black = self._get_viewed_captured_pieces()
+        bot_captured = cap_by_black if player_is_white else cap_by_white
+        player_captured = cap_by_white if player_is_white else cap_by_black
+        bot_adv_w = (
+            self._get_cached_text(self._font_small, f"+{bot_adv}", _MUTED).get_width() + gap
+            if bot_adv > 0
+            else 0
+        )
+        if bot_captured:
+            cursor_x = self._draw_captured_strip(
+                bot_captured,
+                captured_is_white=player_is_white,
+                start_x=cursor_x,
+                center_y=top_cy,
+                max_x=top_max_x - bot_adv_w,
+            )
+
         if bot_adv > 0:
             adv_surf = self._get_cached_text(self._font_small, f"+{bot_adv}", _MUTED)
-            self.screen.blit(adv_surf, adv_surf.get_rect(midleft=(cursor_x, top_cy)))
-            cursor_x += adv_surf.get_width() + gap
+            if cursor_x + adv_surf.get_width() <= top_max_x:
+                self.screen.blit(adv_surf, adv_surf.get_rect(midleft=(cursor_x, top_cy)))
+                cursor_x += adv_surf.get_width() + gap
 
         if self._bot_thinking:
             self._draw_thinking_pill((cursor_x, top_cy))
@@ -3277,14 +3983,30 @@ class GameScreen(BaseScreen):
             midleft=(pl_label_rect.right + gap, bot_cy)
         )
         self.screen.blit(self._bar_flag_image, bot_flag_rect)
+        pl_cursor_x = bot_flag_rect.right + gap
+        bot_max_x = board_rect.right - clock_reserve
+        pl_adv_w = (
+            self._get_cached_text(self._font_small, f"+{player_adv}", _MUTED).get_width() + gap
+            if player_adv > 0
+            else 0
+        )
+        if player_captured:
+            pl_cursor_x = self._draw_captured_strip(
+                player_captured,
+                captured_is_white=not player_is_white,
+                start_x=pl_cursor_x,
+                center_y=bot_cy,
+                max_x=bot_max_x - pl_adv_w,
+            )
 
         if player_adv > 0:
             adv_surf = self._get_cached_text(
                 self._font_small, f"+{player_adv}", _MUTED
             )
-            self.screen.blit(
-                adv_surf, adv_surf.get_rect(midleft=(bot_flag_rect.right + gap, bot_cy))
-            )
+            if pl_cursor_x + adv_surf.get_width() <= bot_max_x:
+                self.screen.blit(
+                    adv_surf, adv_surf.get_rect(midleft=(pl_cursor_x, bot_cy))
+                )
 
         if self._game_started and self._clock.is_timed:
             self._draw_clock_badge(
@@ -4439,6 +5161,14 @@ class GameScreen(BaseScreen):
         # 2b. Unified matte 4-segment move-review dock (|<  <  >  >|)
         self._draw_review_bar()
 
+        # 2c. On-demand post-game Analyze trigger (smoothly collapses as Move review opens)
+        if self._can_show_analysis and self._analyze_bar_rect.height >= 4:
+            self._draw_analyze_button()
+
+        # 2d. Post-game two-segment PGN export dock directly beneath the notation board
+        if self._sidebar_show_pgn:
+            self._draw_pgn_export_bar()
+
         # 3. Quiet footer status / temporary notice
         if self._notice_text and self._notice_timer > 0:
             footer_text, footer_color = self._notice_text, REV_STATUS_ACCENT
@@ -4482,82 +5212,99 @@ class GameScreen(BaseScreen):
         rect = self._moves_rect
         w = max(1, rect.width)
         h = max(1, rect.height)
+        list_h = max(1, min(h, self._moves_list_h))
         radius = max(9, round(11 * self._scale))
-
+        is_over = bool(self._game is not None and self._game.is_game_over)
         san_moves = self._game.san_moves if self._game is not None else []
-        if not san_moves:
-            panel_surf = self._get_aa_rounded_rect(
-                (w, h), radius, REV_PANEL_BG + (255,), REV_PANEL_BORDER + (255,), 1
-            )
-            self.screen.blit(panel_surf, rect.topleft)
-            hint = self._get_cached_text(
-                self._font_move_num, "Make a move to start notation", REV_TEXT_MUTED
-            )
-            self.screen.blit(hint, hint.get_rect(center=rect.center))
-            return
 
         if self._moves_layer is None or self._moves_layer.get_size() != (w, h):
             self._moves_layer = pygame.Surface((w, h), pygame.SRCALPHA)
         layer = self._moves_layer
         layer.fill(REV_PANEL_BG + (255,))
 
-        compact = w < 200
-        pad_x = 5 if compact else max(10, round(12 * self._scale))
-        num_w = 22 if compact else max(28, round(34 * self._scale))
-        num_right = pad_x + num_w - (2 if compact else max(4, round(6 * self._scale)))
-        active_ply = self.viewed_ply
-        reviewing = self.is_reviewing
-
-        total_pairs = (len(san_moves) + 1) // 2
-        for pair_idx in range(total_pairs):
-            local_row_y = (
-                self._moves_pad_y + pair_idx * self._move_row_h - self._move_scroll_y
+        if not san_moves:
+            hint = self._get_cached_text(
+                self._font_move_num, "Make a move to start notation", REV_TEXT_MUTED
             )
-            if local_row_y + self._move_row_h <= 0 or local_row_y >= h:
-                continue
+            layer.blit(hint, hint.get_rect(center=(w // 2, list_h // 2)))
+            max_scroll = 0
+            total_pairs = 0
+        else:
+            compact = w < 200
+            pad_x = 5 if compact else max(10, round(12 * self._scale))
+            num_w = 22 if compact else max(28, round(34 * self._scale))
+            num_right = pad_x + num_w - (2 if compact else max(4, round(6 * self._scale)))
+            active_ply = self.viewed_ply
+            reviewing = self.is_reviewing
+            layer.set_clip(pygame.Rect(0, 0, w, list_h))
 
-            local_row_rect = pygame.Rect(0, local_row_y, w, self._move_row_h)
-            if pair_idx % 2 == 1:
-                pygame.draw.rect(layer, REV_ROW_ALT + (255,), local_row_rect)
+            total_pairs = (len(san_moves) + 1) // 2
+            for pair_idx in range(total_pairs):
+                local_row_y = (
+                    self._moves_pad_y + pair_idx * self._move_row_h - self._move_scroll_y
+                )
+                if local_row_y + self._move_row_h <= 0 or local_row_y >= list_h:
+                    continue
 
-            num_surf = self._get_cached_text(
-                self._font_move_num, f"{pair_idx + 1}.", REV_TEXT_MUTED
-            )
-            layer.blit(
-                num_surf,
-                num_surf.get_rect(midright=(num_right, local_row_rect.centery)),
-            )
+                local_row_rect = pygame.Rect(0, local_row_y, w, self._move_row_h)
+                if pair_idx % 2 == 1:
+                    pygame.draw.rect(layer, REV_ROW_ALT + (255,), local_row_rect)
 
-            w_ply = pair_idx * 2
-            self._draw_san_cell(
-                san_moves[w_ply],
-                self._move_cell_rect(w_ply).move(-rect.left, -rect.top),
-                is_white=True,
-                active=(w_ply == active_ply),
-                hovered=(w_ply == self._hovered_move_ply),
-                review=(reviewing and w_ply == active_ply),
-                target=layer,
-            )
+                num_surf = self._get_cached_text(
+                    self._font_move_num, f"{pair_idx + 1}.", REV_TEXT_MUTED
+                )
+                layer.blit(
+                    num_surf,
+                    num_surf.get_rect(midright=(num_right, local_row_rect.centery)),
+                )
 
-            b_ply = w_ply + 1
-            if b_ply < len(san_moves):
+                show_badges = is_over and not compact and self._analysis_state == "revealed"
+                badge_alpha = (
+                    round(255 * ease_progress(min(1.0, self._analysis_reveal_t * 1.45), "ease_out_cubic"))
+                    if show_badges
+                    else 0
+                )
+                w_ply = pair_idx * 2
+                w_key = self._ply_quality.get(w_ply + 1) if badge_alpha > 4 else None
                 self._draw_san_cell(
-                    san_moves[b_ply],
-                    self._move_cell_rect(b_ply).move(-rect.left, -rect.top),
-                    is_white=False,
-                    active=(b_ply == active_ply),
-                    hovered=(b_ply == self._hovered_move_ply),
-                    review=(reviewing and b_ply == active_ply),
+                    san_moves[w_ply],
+                    self._move_cell_rect(w_ply).move(-rect.left, -rect.top),
+                    is_white=True,
+                    active=(w_ply == active_ply),
+                    hovered=(w_ply == self._hovered_move_ply),
+                    review=(reviewing and w_ply == active_ply),
+                    quality_key=w_key,
+                    quality_alpha=badge_alpha,
                     target=layer,
                 )
 
-        max_scroll = self._max_move_scroll()
-        if max_scroll > 0:
-            fade_h = min(max(12, round(16 * self._scale)), max(1, h // 4))
-            if self._move_scroll_y > 0:
-                layer.blit(self._get_scroll_fade(w, fade_h, True), (0, 0))
-            if self._move_scroll_y < max_scroll:
-                layer.blit(self._get_scroll_fade(w, fade_h, False), (0, h - fade_h))
+                b_ply = w_ply + 1
+                if b_ply < len(san_moves):
+                    b_key = self._ply_quality.get(b_ply + 1) if badge_alpha > 4 else None
+                    self._draw_san_cell(
+                        san_moves[b_ply],
+                        self._move_cell_rect(b_ply).move(-rect.left, -rect.top),
+                        is_white=False,
+                        active=(b_ply == active_ply),
+                        hovered=(b_ply == self._hovered_move_ply),
+                        review=(reviewing and b_ply == active_ply),
+                        quality_key=b_key,
+                        quality_alpha=badge_alpha,
+                        target=layer,
+                    )
+
+            max_scroll = self._max_move_scroll()
+            if max_scroll > 0:
+                fade_h = min(max(12, round(16 * self._scale)), max(1, list_h // 4))
+                if self._move_scroll_y > 0:
+                    layer.blit(self._get_scroll_fade(w, fade_h, True), (0, 0))
+                if self._move_scroll_y < max_scroll:
+                    layer.blit(self._get_scroll_fade(w, fade_h, False), (0, list_h - fade_h))
+            layer.set_clip(None)
+
+        if self._sidebar_show_summary and self._summary_rect.height > 0:
+            local_sum = self._summary_rect.move(-rect.left, -rect.top)
+            self._draw_sidebar_move_summary(layer, local_sum)
 
         mask = self._get_aa_rounded_rect((w, h), radius, (255, 255, 255, 255))
         layer.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
@@ -4567,15 +5314,16 @@ class GameScreen(BaseScreen):
             track_w = max(4, round(4 * self._scale))
             right_inset = max(5, round(6 * self._scale))
             v_inset = max(8, round(10 * self._scale))
-            track_h = max(24, h - v_inset * 2)
+            track_h = max(24, list_h - v_inset * 2)
             total_h = total_pairs * self._move_row_h + self._moves_pad_y * 2
-            thumb_h = max(22, min(track_h, int(track_h * (h / max(1, total_h)))))
+            thumb_h = max(22, min(track_h, int(track_h * (list_h / max(1, total_h)))))
             ratio = self._move_scroll_y / max_scroll
             thumb_y = rect.top + v_inset + int((track_h - thumb_h) * ratio)
             thumb_x = rect.right - track_w - right_inset
+            list_hit = pygame.Rect(rect.left, rect.top, w, list_h)
             thumb_col = (
                 REV_SCROLL_THUMB_HOVER
-                if rect.collidepoint(pygame.mouse.get_pos())
+                if list_hit.collidepoint(pygame.mouse.get_pos())
                 else REV_SCROLL_THUMB
             )
             thumb_surf = self._get_aa_rounded_rect(
@@ -4587,6 +5335,415 @@ class GameScreen(BaseScreen):
             (w, h), radius, None, REV_PANEL_BORDER + (255,), 1
         )
         self.screen.blit(border_surf, rect.topleft)
+
+    def _get_quality_badge_icon(self, key: str, size: int) -> pygame.Surface:
+        """Render and cache a crisp 4x-supersampled Chess.com-style circular classification badge."""
+        d = max(10, int(size))
+        cache_key = (key, d)
+        cached = self._quality_badge_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        bg = _MOVE_QUALITY_COLORS.get(key, (129, 182, 76))
+        rim = _MOVE_QUALITY_RIMS.get(key, (168, 214, 120))
+        hi = max(84, d * 4)
+        surf = pygame.Surface((hi, hi), pygame.SRCALPHA)
+        surf.fill((*bg, 0))
+        c = hi * 0.5
+        rad = round(hi * 0.468)
+        pygame.draw.circle(surf, (*bg, 255), (round(c), round(c)), rad)
+        # Subtle inner lighting sheen on upper edge for modern medallion depth
+        rim_w = max(3, round(hi * 0.042))
+        pygame.draw.circle(surf, (*rim, 215), (round(c), round(c)), rad, width=rim_w)
+
+        white = (252, 252, 250, 255)
+
+        def _bang(nx: float, top_n: float, bot_n: float, cap_n: float) -> None:
+            px = hi * nx
+            cap_r = max(2, round(hi * cap_n))
+            top_y = hi * top_n + cap_r
+            dot_y = hi * bot_n - cap_r
+            stem_bot = max(top_y + 1, dot_y - cap_r * 3.15)
+            self._draw_aa_round_segment(surf, (px, top_y), (px, stem_bot), cap_r, white)
+            pygame.draw.circle(surf, white, (round(px), round(dot_y)), max(2, round(cap_r * 1.05)))
+
+        def _qmark(nx: float, top_n: float, bot_n: float, scale_w: float, cap_n: float) -> None:
+            cx = hi * nx
+            cap_r = max(2, round(hi * cap_n))
+            top_y = hi * top_n + cap_r
+            dot_y = hi * bot_n - cap_r
+            rx = hi * 0.132 * scale_w
+            ry = hi * 0.112
+            cy_arc = top_y + ry
+            start_deg = 196.0
+            end_deg = 416.0
+            steps = 28
+            last_x, last_y = cx, cy_arc
+            for i in range(steps + 1):
+                ang = math.radians(start_deg + (end_deg - start_deg) * (i / steps))
+                last_x = cx + math.cos(ang) * rx
+                last_y = cy_arc + math.sin(ang) * ry
+                pygame.draw.circle(surf, white, (round(last_x), round(last_y)), cap_r)
+            stem_top_y = last_y + hi * 0.068
+            stem_bot_y = max(stem_top_y, dot_y - cap_r * 3.1)
+            ctrl_x, ctrl_y = cx, last_y + hi * 0.032
+            for i in range(13):
+                t = i / 12
+                mt = 1.0 - t
+                bx = mt * mt * last_x + 2 * mt * t * ctrl_x + t * t * cx
+                by = mt * mt * last_y + 2 * mt * t * ctrl_y + t * t * stem_top_y
+                pygame.draw.circle(surf, white, (round(bx), round(by)), cap_r)
+            if stem_bot_y > stem_top_y:
+                self._draw_aa_round_segment(surf, (cx, stem_top_y), (cx, stem_bot_y), cap_r, white)
+            pygame.draw.circle(surf, white, (round(cx), round(dot_y)), max(2, round(cap_r * 1.05)))
+
+        if key == "PLAYER_BRILLIANT":
+            _bang(0.39, 0.23, 0.78, 0.056)
+            _bang(0.61, 0.23, 0.78, 0.056)
+        elif key == "PLAYER_GREAT":
+            _bang(0.50, 0.21, 0.80, 0.070)
+        elif key == "PLAYER_BEST":
+            outer_r = hi * 0.315
+            inner_r = hi * 0.142
+            star_cy = hi * 0.518
+            pts = []
+            for i in range(10):
+                ang = math.radians(-90.0 + i * 36.0)
+                rr = outer_r if i % 2 == 0 else inner_r
+                pts.append((c + math.cos(ang) * rr, star_cy + math.sin(ang) * rr))
+            pygame.draw.polygon(surf, white, pts)
+        elif key == "PLAYER_GOOD":
+            cap_r = max(2, round(hi * 0.064))
+            p0 = (hi * 0.28, hi * 0.52)
+            p1 = (hi * 0.435, hi * 0.675)
+            p2 = (hi * 0.725, hi * 0.345)
+            self._draw_aa_round_segment(surf, p0, p1, cap_r, white)
+            self._draw_aa_round_segment(surf, p1, p2, cap_r, white)
+        elif key == "PLAYER_DUBIOUS":
+            _qmark(0.39, 0.24, 0.77, 0.80, 0.050)
+            _bang(0.665, 0.24, 0.77, 0.050)
+        elif key == "PLAYER_MISTAKE":
+            _qmark(0.50, 0.22, 0.79, 1.06, 0.062)
+        else:  # PLAYER_BLUNDER
+            _qmark(0.36, 0.25, 0.77, 0.76, 0.047)
+            _qmark(0.64, 0.25, 0.77, 0.76, 0.047)
+
+        out = pygame.transform.smoothscale(surf, (d, d))
+        if pygame.display.get_surface() is not None:
+            try:
+                out = out.convert_alpha()
+            except pygame.error:
+                pass
+        if len(self._quality_badge_cache) >= 64:
+            self._quality_badge_cache.clear()
+        self._quality_badge_cache[cache_key] = out
+        return out
+
+    @classmethod
+    def _make_analyze_icon(cls, size: int, color: tuple[int, int, int]) -> pygame.Surface:
+        """Create and cache a crisp 4x-supersampled magnifying-glass + sparkle icon."""
+        cache_key = ("analyze_icon", size, color)
+        if cache_key in cls._asset_cache:
+            return cls._asset_cache[cache_key]
+        hi = max(60, size * 4)
+        surf = pygame.Surface((hi, hi), pygame.SRCALPHA)
+        surf.fill((*color, 0))
+        rgba = (*color, 255)
+        stroke = max(4, round(hi * 0.082))
+        cap_r = max(2, stroke // 2)
+        cx, cy = hi * 0.44, hi * 0.44
+        r = hi * 0.255
+        pygame.draw.circle(surf, rgba, (round(cx), round(cy)), round(r), width=stroke)
+        h0 = (cx + r * 0.70, cy + r * 0.70)
+        h1 = (hi * 0.80, hi * 0.80)
+        cls._draw_aa_round_segment(surf, h0, h1, cap_r, rgba)
+        # Subtle 4-point star sparkle inside the lens
+        sr_out = hi * 0.125
+        sr_in = hi * 0.042
+        pts = []
+        for i in range(8):
+            ang = math.radians(-90.0 + i * 45.0)
+            rr = sr_out if i % 2 == 0 else sr_in
+            pts.append((cx + math.cos(ang) * rr, cy + math.sin(ang) * rr))
+        pygame.draw.polygon(surf, rgba, pts)
+        out = pygame.transform.smoothscale(surf, (size, size))
+        cls._asset_cache[cache_key] = out
+        return out
+
+    def _draw_analyze_button(self) -> None:
+        """Draw the muted olive-sage on-demand Analyze button (fades out as review opens)."""
+        rect = self._analyze_bar_rect
+        alpha_f = max(0.0, min(1.0, 1.0 - ease_progress(self._analysis_expand_t, "ease_out_cubic") * 1.45))
+        if alpha_f <= 0.02 or rect.height < 6:
+            return
+        rad = max(7, min(round(9 * self._scale), rect.height // 2))
+        canvas = pygame.Surface(rect.size, pygame.SRCALPHA)
+        local_btn = Button(
+            pygame.Rect(0, 0, rect.width, rect.height),
+            "",
+            self._font_pgn_btn,
+            color=(122, 160, 90),
+            hover_color=(136, 174, 103),
+            press_feedback=False,
+        )
+        local_btn._hover_t = self._btn_analyze._hover_t
+        local_btn._pressed_t = self._btn_analyze._pressed_t
+        icon_sz = max(13, min(rect.height - 10, round(15.5 * self._scale)))
+        icon = self._make_analyze_icon(icon_sz, (248, 250, 245))
+        prev_font = self._font_dlg_btn
+        self._font_dlg_btn = self._font_pgn_btn
+        self._draw_modern_dialog_button(
+            canvas, local_btn, "Analyze", icon, primary=True, radius=rad
+        )
+        self._font_dlg_btn = prev_font
+        if alpha_f < 0.995:
+            canvas.set_alpha(round(255 * alpha_f))
+        self.screen.blit(canvas, rect.topleft)
+
+    def _draw_sidebar_move_summary(
+        self, layer: pygame.Surface, area: pygame.Rect
+    ) -> None:
+        """Draw the animated post-game Move review drawer inside the notation board."""
+        s = self._scale
+        prev_clip = layer.get_clip()
+        layer.set_clip(area)
+        pygame.draw.rect(layer, (34, 32, 29, 255), area)
+        pygame.draw.line(
+            layer,
+            REV_PANEL_BORDER + (255,),
+            (area.left, area.top),
+            (area.right, area.top),
+            1,
+        )
+
+        pad_x = max(11, round(14 * s))
+        expand_eased = ease_progress(self._analysis_expand_t, "ease_out_cubic")
+
+        if self._analysis_state == "analyzing":
+            scan_eased = ease_progress(self._analysis_scan_t, "ease_out_cubic")
+            pct = min(100, round(scan_eased * 100))
+            inner_w = max(80, area.width - pad_x * 2)
+            bar_h = max(6, round(7 * s))
+            cy = area.top + max(area.height // 2, self._target_summary_h // 2)
+            lbl_y = cy - max(16, round(19 * s))
+            icon_sz = max(13, round(15 * s))
+            lens = self._make_analyze_icon(icon_sz, (164, 200, 130))
+            lbl = self._get_cached_text(
+                self._font_summary_hdr, "Analyzing moves...", (226, 221, 213)
+            )
+            layer.blit(lens, lens.get_rect(midleft=(area.left + pad_x, lbl_y)))
+            layer.blit(
+                lbl,
+                lbl.get_rect(midleft=(area.left + pad_x + icon_sz + 7, lbl_y)),
+            )
+            pct_surf = self._get_cached_text(
+                self._font_summary_num, f"{pct}%", (164, 200, 130)
+            )
+            layer.blit(pct_surf, pct_surf.get_rect(midright=(area.right - pad_x, lbl_y)))
+
+            track_rect = pygame.Rect(area.left + pad_x, cy + 2, inner_w, bar_h)
+            track_surf = self._get_aa_rounded_rect(
+                track_rect.size, bar_h // 2, (48, 45, 41, 255), (66, 62, 56, 255), 1
+            )
+            layer.blit(track_surf, track_rect.topleft)
+            fill_w = max(bar_h, round(inner_w * scan_eased))
+            fill_surf = self._get_aa_rounded_rect(
+                (min(inner_w, fill_w), bar_h), bar_h // 2, (129, 182, 76, 255)
+            )
+            layer.blit(fill_surf, track_rect.topleft)
+            # Soft glowing sweep highlight along the leading edge of the scan bar
+            glint_w = min(36, fill_w)
+            glint_x = track_rect.left + min(inner_w, fill_w) - glint_w
+            glint = self._get_aa_rounded_rect(
+                (max(4, glint_w), bar_h), bar_h // 2, (194, 228, 154, 135)
+            )
+            layer.blit(glint, (glint_x, track_rect.top))
+            layer.set_clip(prev_clip)
+            return
+
+        # Revealed (or smoothly collapsing) state
+        hdr_alpha = (
+            round(255 * ease_progress(min(1.0, self._analysis_reveal_t * 3.0), "ease_out_cubic"))
+            if self._analysis_state == "revealed"
+            else round(255 * expand_eased)
+        )
+        y = area.top + self._summary_pad_top
+        hdr_surf = self._get_cached_text(
+            self._font_summary_hdr, "Move review", (226, 221, 213)
+        ).copy()
+        hdr_surf.set_alpha(hdr_alpha)
+        layer.blit(hdr_surf, (area.left + pad_x, y))
+
+        hide_hovered = self._summary_hide_rect.collidepoint(pygame.mouse.get_pos())
+        hide_col = (224, 219, 211) if hide_hovered else (142, 137, 129)
+        hide_surf = self._get_cached_text(self._font_summary_lbl, "Hide", hide_col).copy()
+        hide_surf.set_alpha(hdr_alpha)
+        hdr_cy = y + hdr_surf.get_height() // 2
+        hide_rect_local = hide_surf.get_rect(midright=(area.right - pad_x, hdr_cy))
+        layer.blit(hide_surf, hide_rect_local)
+
+        checked = len(self._evaluated_plies)
+        if checked > 0:
+            meta_txt = f"{checked} moves  ·  "
+            meta_surf = self._get_cached_text(
+                self._font_summary_lbl, meta_txt, (124, 119, 111)
+            ).copy()
+            meta_surf.set_alpha(hdr_alpha)
+            if hide_rect_local.left - meta_surf.get_width() > area.left + pad_x + hdr_surf.get_width() + 8:
+                layer.blit(meta_surf, meta_surf.get_rect(midright=(hide_rect_local.left, hdr_cy)))
+
+        grid_top = y + hdr_surf.get_height() + self._summary_hdr_gap
+        col_gap = max(14, round(20 * s))
+        inner_w = max(80, area.width - pad_x * 2)
+        col_w = (inner_w - col_gap) // 2
+        left_x = area.left + pad_x
+        right_x = left_x + col_w + col_gap
+        right_w = area.right - pad_x - right_x
+
+        has_brilliant = self._move_quality_counts.get("PLAYER_BRILLIANT", 0) > 0
+        left_keys: tuple[tuple[str, str], ...] = (
+            (
+                ("PLAYER_BRILLIANT", "Brilliant"),
+                ("PLAYER_GREAT", "Great"),
+                ("PLAYER_BEST", "Best"),
+                ("PLAYER_GOOD", "Good"),
+            )
+            if has_brilliant
+            else (
+                ("PLAYER_GREAT", "Great"),
+                ("PLAYER_BEST", "Best"),
+                ("PLAYER_GOOD", "Good"),
+            )
+        )
+        right_keys: tuple[tuple[str, str], ...] = (
+            ("PLAYER_DUBIOUS", "Inaccuracy"),
+            ("PLAYER_MISTAKE", "Mistake"),
+            ("PLAYER_BLUNDER", "Blunder"),
+        )
+        badge_sz = max(15, round(17.5 * s))
+        badge_gap = max(6, round(8 * s))
+        row_h = self._summary_row_h
+        max_rows = max(len(left_keys), len(right_keys))
+
+        for col_idx, (col_x, cw, items) in enumerate(
+            ((left_x, col_w, left_keys), (right_x, right_w, right_keys))
+        ):
+            for row_idx, (key, label) in enumerate(items):
+                if self._analysis_state == "revealed":
+                    stagger = (row_idx * 0.11 + col_idx * 0.06)
+                    raw_t = (self._analysis_reveal_t - stagger) / max(0.25, 1.0 - max_rows * 0.11)
+                    rt = max(0.0, min(1.0, raw_t))
+                    eased = ease_progress(rt, "ease_out_cubic")
+                    # Gentle overshoot pop on the circular badge icon
+                    pop_scale = 0.72 + 0.28 * eased + (0.09 * math.sin(rt * math.pi) if rt < 1.0 else 0.0)
+                    slide_y = round((1.0 - eased) * 8.0 * s)
+                else:
+                    eased = expand_eased
+                    pop_scale = 1.0
+                    slide_y = 0
+
+                if eased <= 0.01:
+                    continue
+                cy = grid_top + row_idx * row_h + row_h // 2 + slide_y
+                target_count = int(self._move_quality_counts.get(key, 0))
+                shown_count = (
+                    round(target_count * eased)
+                    if self._analysis_state == "revealed"
+                    else target_count
+                )
+                has_any = target_count > 0
+
+                base_badge = self._get_quality_badge_icon(key, badge_sz)
+                draw_sz = max(8, round(badge_sz * pop_scale))
+                badge = (
+                    pygame.transform.smoothscale(base_badge, (draw_sz, draw_sz))
+                    if draw_sz != badge_sz
+                    else base_badge.copy()
+                )
+                badge_alpha = round((255 if has_any else 108) * eased)
+                badge.set_alpha(badge_alpha)
+                layer.blit(badge, badge.get_rect(center=(col_x + badge_sz // 2, cy)))
+
+                lbl_col = (212, 207, 198) if has_any else (128, 123, 115)
+                num_col = (242, 238, 230) if has_any else (106, 102, 95)
+                txt_alpha = round(255 * eased)
+
+                num_surf = self._get_cached_text(
+                    self._font_summary_num, str(shown_count), num_col
+                )
+                if txt_alpha < 255:
+                    num_surf = num_surf.copy()
+                    num_surf.set_alpha(txt_alpha)
+                layer.blit(num_surf, num_surf.get_rect(midright=(col_x + cw, cy)))
+
+                max_lbl_w = max(24, cw - badge_sz - badge_gap - num_surf.get_width() - 6)
+                lbl_surf = self._get_cached_text(
+                    self._font_summary_lbl,
+                    self._ellipsize(label, self._font_summary_lbl, max_lbl_w),
+                    lbl_col,
+                )
+                if txt_alpha < 255:
+                    lbl_surf = lbl_surf.copy()
+                    lbl_surf.set_alpha(txt_alpha)
+                layer.blit(
+                    lbl_surf,
+                    lbl_surf.get_rect(midleft=(col_x + badge_sz + badge_gap, cy)),
+                )
+        layer.set_clip(prev_clip)
+
+    def _draw_pgn_export_bar(self) -> None:
+        """Draw the unified matte two-segment Copy PGN / Save PGN dock below notation."""
+        dock_r = max(8, round(10 * self._scale))
+        dock_surf = self._get_aa_rounded_rect(
+            self._pgn_bar_rect.size,
+            dock_r,
+            REV_DOCK_BG + (255,),
+            REV_BTN_BORDER + (255,),
+            1,
+        )
+        self.screen.blit(dock_surf, self._pgn_bar_rect.topleft)
+
+        seg_r = max(5, round(7 * self._scale))
+        icon_sz = max(13, round(14.5 * self._scale))
+        icon_gap = max(5, round(7 * self._scale))
+        compact = self._pgn_bar_rect.width < 200
+        specs = (
+            (
+                self._btn_sidebar_copy_pgn,
+                "copy",
+                "Copied" if self._sidebar_copy_timer > 0.0 else ("Copy" if compact else "Copy PGN"),
+                self._sidebar_copy_timer > 0.0,
+            ),
+            (
+                self._btn_sidebar_save_pgn,
+                "save",
+                "Saved" if self._sidebar_save_timer > 0.0 else ("Save" if compact else "Save PGN"),
+                self._sidebar_save_timer > 0.0,
+            ),
+        )
+        for button, kind, label, confirmed in specs:
+            rect = button.base_rect
+            if confirmed:
+                fill_col = REV_SEL_BG
+                fg_col = (182, 212, 152)
+            else:
+                fill_col = _lerp_tc_rgb(REV_BTN_BG, REV_BTN_HOVER, button._hover_t)
+                if button._pressed_t > 0.0:
+                    fill_col = _lerp_tc_rgb(
+                        fill_col, REV_BTN_PRESSED, min(1.0, button._pressed_t)
+                    )
+                fg_col = _lerp_tc_rgb(REV_ICON_ENABLED, REV_ICON_HOVER, button._hover_t)
+            seg_surf = self._get_aa_rounded_rect(rect.size, seg_r, fill_col + (255,))
+            self.screen.blit(seg_surf, rect.topleft)
+
+            icon = self._make_pgn_icon("check" if confirmed else kind, icon_sz, fg_col)
+            txt = self._get_cached_text(self._font_pgn_btn, label, fg_col)
+            total_w = icon.get_width() + icon_gap + txt.get_width()
+            sx = rect.centerx - total_w // 2
+            self.screen.blit(icon, icon.get_rect(midleft=(sx, rect.centery)))
+            self.screen.blit(
+                txt, txt.get_rect(midleft=(sx + icon.get_width() + icon_gap, rect.centery))
+            )
 
     @classmethod
     def _load_notation_piece_icon(
@@ -4755,6 +5912,8 @@ class GameScreen(BaseScreen):
         hovered: bool = False,
         is_white: bool = True,
         review: bool = False,
+        quality_key: str | None = None,
+        quality_alpha: int = 255,
         target: pygame.Surface | None = None,
     ) -> None:
         dest = target if target is not None else self.screen
@@ -4780,7 +5939,9 @@ class GameScreen(BaseScreen):
             )
             dest.blit(hover_surf, cell_rect.topleft)
 
-        max_w = max(1, cell_rect.width - pad_x * 2)
+        badge_sz = max(12, round(13.5 * self._scale))
+        badge_reserve = (badge_sz + 5) if quality_key is not None else 0
+        max_w = max(1, cell_rect.width - pad_x * 2 - badge_reserve)
         if text_surf.get_width() > max_w:
             area = pygame.Rect(0, 0, max_w, text_surf.get_height())
             dest.blit(
@@ -4793,6 +5954,13 @@ class GameScreen(BaseScreen):
                 text_surf,
                 text_surf.get_rect(midleft=(cell_rect.left + pad_x, cell_rect.centery)),
             )
+        if quality_key is not None and quality_alpha > 4:
+            badge = self._get_quality_badge_icon(quality_key, badge_sz)
+            if quality_alpha < 255:
+                badge = badge.copy()
+                badge.set_alpha(quality_alpha)
+            badge_cx = cell_rect.right - pad_x - badge_sz // 2 + 2
+            dest.blit(badge, badge.get_rect(center=(badge_cx, cell_rect.centery)))
 
     def _draw_review_bar(self) -> None:
         """Draw unified matte 4-segment review dock (first, prev, next, last)."""
@@ -4919,71 +6087,91 @@ class GameScreen(BaseScreen):
 
     @classmethod
     def _make_dialog_result_icon(cls, category: str, size: int) -> pygame.Surface:
-        """Create and cache a 2x-supersampled result icon badge (win trophy / loss flag / draw)."""
-        cache_key = (f"dialog_result:{category}", (size, size))
+        """Create and cache a crisp 4x-supersampled minimalist result emblem."""
+        cache_key = (f"dialog_result_v2:{category}", (size, size))
         if cache_key in cls._asset_cache:
             return cls._asset_cache[cache_key]
 
-        hi = max(32, size * 2)
+        hi = max(128, size * 4)
         surf = pygame.Surface((hi, hi), pygame.SRCALPHA)
         cx, cy = hi // 2, hi // 2
-        radius = hi // 2 - 2
+        radius = hi // 2 - 4
 
         if category == "win":
-            accent = DIALOG_WIN_COLOR
-            pygame.draw.circle(surf, (*accent, 36), (cx, cy), radius)
-            pygame.draw.circle(surf, (*accent, 115), (cx, cy), radius, width=3)
-            # Trophy cup silhouette (warm gold / green-accented modern emblem)
-            gold = DIALOG_CROWN_GOLD
-            cup_w = int(hi * 0.42)
-            cup_h = int(hi * 0.34)
-            cup_top = int(hi * 0.24)
-            cup_rect = pygame.Rect(cx - cup_w // 2, cup_top, cup_w, cup_h)
-            pygame.draw.rect(
-                surf,
-                gold,
-                cup_rect,
-                border_top_left_radius=4,
-                border_top_right_radius=4,
-                border_bottom_left_radius=cup_w // 2,
-                border_bottom_right_radius=cup_w // 2,
+            ring_rgb = (146, 186, 108)
+            fg = (226, 190, 104, 255)
+            surf.fill((*ring_rgb, 0))
+            pygame.draw.circle(surf, (*ring_rgb, 26), (cx, cy), radius)
+            pygame.draw.circle(surf, (*ring_rgb, 78), (cx, cy), radius, width=max(3, hi // 44))
+            top_y = hi * 0.275
+            bot_y = hi * 0.565
+            half_top = hi * 0.175
+            pts: list[tuple[float, float]] = [(cx - half_top, top_y), (cx + half_top, top_y)]
+            steps = 20
+            for i in range(steps + 1):
+                ang = (i / steps) * math.pi
+                pts.append((cx + math.cos(ang) * half_top, top_y + (math.sin(ang) ** 0.78) * (bot_y - top_y)))
+            pygame.draw.polygon(surf, fg, pts)
+            sw = max(4, round(hi * 0.040))
+            for side in (-1, 1):
+                h_pts = []
+                for i in range(15):
+                    ang = -math.pi * 0.48 + (i / 14) * math.pi * 0.96
+                    hx = cx + side * (half_top - sw * 0.25 + math.cos(ang) * hi * 0.095)
+                    hy = top_y + hi * 0.115 + math.sin(ang) * hi * 0.088
+                    h_pts.append((hx, hy))
+                pygame.draw.lines(surf, fg, False, h_pts, sw)
+            stem = (
+                (cx - hi * 0.032, bot_y - 2),
+                (cx + hi * 0.032, bot_y - 2),
+                (cx + hi * 0.046, hi * 0.675),
+                (cx - hi * 0.046, hi * 0.675),
             )
-            # Side handles
-            h_r = int(hi * 0.11)
-            h_y = cup_top + int(cup_h * 0.35)
-            pygame.draw.circle(surf, gold, (cup_rect.left - h_r // 3, h_y), h_r, width=max(3, hi // 26))
-            pygame.draw.circle(surf, gold, (cup_rect.right + h_r // 3, h_y), h_r, width=max(3, hi // 26))
-            # Stem & pedestal base
-            stem_w = max(5, int(hi * 0.08))
-            stem_h = int(hi * 0.14)
-            pygame.draw.rect(surf, gold, (cx - stem_w // 2, cup_rect.bottom - 2, stem_w, stem_h))
-            base_w = int(hi * 0.34)
-            base_h = max(6, int(hi * 0.08))
+            pygame.draw.polygon(surf, fg, stem)
+            base_w = round(hi * 0.27)
+            base_h = max(6, round(hi * 0.056))
             pygame.draw.rect(
                 surf,
-                gold,
-                (cx - base_w // 2, cup_rect.bottom + stem_h - 3, base_w, base_h),
+                fg,
+                (cx - base_w // 2, round(hi * 0.672), base_w, base_h),
                 border_radius=base_h // 2,
             )
         elif category == "loss":
-            accent = DIALOG_LOSS_COLOR
-            pygame.draw.circle(surf, (*accent, 36), (cx, cy), radius)
-            pygame.draw.circle(surf, (*accent, 115), (cx, cy), radius, width=3)
-            flag_sz = max(16, int(hi * 0.50))
-            flag_surf = cls._load_action_icon("resign.png", flag_sz, accent)
-            surf.blit(flag_surf, flag_surf.get_rect(center=(cx, cy)))
+            ring_rgb = (212, 110, 102)
+            fg = (222, 124, 116, 255)
+            surf.fill((*ring_rgb, 0))
+            pygame.draw.circle(surf, (*ring_rgb, 26), (cx, cy), radius)
+            pygame.draw.circle(surf, (*ring_rgb, 78), (cx, cy), radius, width=max(3, hi // 44))
+            sw = max(4, round(hi * 0.044))
+            pole_x0 = round(hi * 0.35)
+            pole_top = round(hi * 0.27)
+            pole_bot = round(hi * 0.73)
+            pygame.draw.line(surf, fg, (pole_x0, pole_top), (pole_x0, pole_bot), sw)
+            pygame.draw.circle(surf, fg, (pole_x0, pole_top), sw // 2)
+            pygame.draw.circle(surf, fg, (pole_x0, pole_bot), sw // 2)
+            flag_pts = (
+                (pole_x0 + sw // 2 - 1, pole_top + round(hi * 0.015)),
+                (round(hi * 0.68), pole_top + round(hi * 0.075)),
+                (round(hi * 0.61), pole_top + round(hi * 0.165)),
+                (round(hi * 0.68), pole_top + round(hi * 0.255)),
+                (pole_x0 + sw // 2 - 1, pole_top + round(hi * 0.295)),
+            )
+            pygame.draw.polygon(surf, fg, flag_pts)
         else:
-            accent = DIALOG_DRAW_COLOR
-            pygame.draw.circle(surf, (*accent, 36), (cx, cy), radius)
-            pygame.draw.circle(surf, (*accent, 115), (cx, cy), radius, width=3)
-            # Clean balanced equals emblem for Draw
-            bar_w = int(hi * 0.44)
-            bar_h = max(6, int(hi * 0.10))
-            gap = int(hi * 0.10)
-            r_top = pygame.Rect(cx - bar_w // 2, cy - gap // 2 - bar_h, bar_w, bar_h)
-            r_bot = pygame.Rect(cx - bar_w // 2, cy + gap // 2, bar_w, bar_h)
-            pygame.draw.rect(surf, accent, r_top, border_radius=bar_h // 2)
-            pygame.draw.rect(surf, accent, r_bot, border_radius=bar_h // 2)
+            ring_rgb = (158, 174, 192)
+            fg = (182, 196, 212, 255)
+            surf.fill((*ring_rgb, 0))
+            pygame.draw.circle(surf, (*ring_rgb, 24), (cx, cy), radius)
+            pygame.draw.circle(surf, (*ring_rgb, 74), (cx, cy), radius, width=max(3, hi // 44))
+            bar_w = round(hi * 0.38)
+            bar_h = max(6, round(hi * 0.064))
+            gap = round(hi * 0.088)
+            pygame.draw.rect(
+                surf, fg, (cx - bar_w // 2, cy - gap // 2 - bar_h, bar_w, bar_h), border_radius=bar_h // 2
+            )
+            pygame.draw.rect(
+                surf, fg, (cx - bar_w // 2, cy + gap // 2, bar_w, bar_h), border_radius=bar_h // 2
+            )
 
         final = pygame.transform.smoothscale(surf, (size, size))
         cls._asset_cache[cache_key] = final
@@ -4991,166 +6179,362 @@ class GameScreen(BaseScreen):
 
     @classmethod
     def _make_crown_badge(cls, size: int) -> pygame.Surface:
-        """Create and cache a 2x-supersampled gold crown badge for the winner's avatar."""
-        cache_key = ("dialog_crown", (size, size))
+        """Create and cache a sleek 4x-supersampled champagne-gold crown emblem."""
+        cache_key = ("dialog_crown_v2", (size, size))
         if cache_key in cls._asset_cache:
             return cls._asset_cache[cache_key]
 
-        hi = max(24, size * 2)
+        hi = max(64, size * 4)
+        gold = (228, 192, 104)
         surf = pygame.Surface((hi, hi), pygame.SRCALPHA)
-        pad_x = int(hi * 0.12)
-        base_y = int(hi * 0.80)
-        mid_y = int(hi * 0.48)
-        top_y = int(hi * 0.20)
+        surf.fill((*gold, 0))
+        left_x = hi * 0.18
+        right_x = hi * 0.82
+        base_y = hi * 0.78
+        l_tip = (hi * 0.14, hi * 0.38)
+        m_tip = (hi * 0.50, hi * 0.24)
+        r_tip = (hi * 0.86, hi * 0.38)
         pts = (
-            (pad_x, base_y),
-            (pad_x + int(hi * 0.06), int(hi * 0.32)),
-            (int(hi * 0.34), mid_y),
-            (hi // 2, top_y),
-            (int(hi * 0.66), mid_y),
-            (hi - pad_x - int(hi * 0.06), int(hi * 0.32)),
-            (hi - pad_x, base_y),
+            (left_x, base_y),
+            l_tip,
+            (hi * 0.34, hi * 0.55),
+            m_tip,
+            (hi * 0.66, hi * 0.55),
+            r_tip,
+            (right_x, base_y),
         )
-        pygame.draw.polygon(surf, DIALOG_CROWN_GOLD, pts)
+        pygame.draw.polygon(surf, (*gold, 255), pts)
+        band_h = max(4, round(hi * 0.085))
         pygame.draw.rect(
             surf,
-            DIALOG_CROWN_GOLD,
-            (pad_x, base_y - 2, hi - pad_x * 2, max(4, int(hi * 0.12))),
-            border_radius=3,
+            (*gold, 255),
+            (round(left_x), round(base_y - band_h * 0.4), round(right_x - left_x), band_h),
+            border_radius=band_h // 2,
         )
+        dot_r = max(3, round(hi * 0.048))
+        for tx, ty in (l_tip, m_tip, r_tip):
+            pygame.draw.circle(surf, (*gold, 255), (round(tx), round(ty)), dot_r)
+        final = pygame.transform.smoothscale(surf, (size, size))
+        cls._asset_cache[cache_key] = final
+        return final
+
+    @classmethod
+    def _draw_aa_round_segment(
+        cls,
+        surf: pygame.Surface,
+        p0: tuple[float, float],
+        p1: tuple[float, float],
+        radius: int,
+        rgba: tuple[int, int, int, int],
+    ) -> None:
+        dist = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+        steps = max(4, int(dist))
+        for k in range(steps + 1):
+            t = k / steps
+            px = round(p0[0] + (p1[0] - p0[0]) * t)
+            py = round(p0[1] + (p1[1] - p0[1]) * t)
+            pygame.draw.circle(surf, rgba, (px, py), radius)
+
+    @classmethod
+    def _make_replay_icon(cls, size: int, color: tuple[int, int, int]) -> pygame.Surface:
+        """Create and cache a crisp 4x-supersampled circular refresh arrow stroke icon."""
+        cache_key = ("dialog_replay_v2", size, color)
+        if cache_key in cls._asset_cache:
+            return cls._asset_cache[cache_key]
+
+        hi = max(64, size * 4)
+        surf = pygame.Surface((hi, hi), pygame.SRCALPHA)
+        surf.fill((*color, 0))
+        cx, cy = hi * 0.5, hi * 0.5
+        r = hi * 0.31
+        cap_r = max(2, round(hi * 0.042))
+        rgba = (*color, 255)
+        start_deg = 32.0
+        end_deg = 316.0
+        steps = 56
+        for i in range(steps + 1):
+            ang = math.radians(start_deg + (end_deg - start_deg) * (i / steps))
+            pygame.draw.circle(surf, rgba, (round(cx + math.cos(ang) * r), round(cy + math.sin(ang) * r)), cap_r)
+        tip_ang = math.radians(end_deg)
+        tx = cx + math.cos(tip_ang) * r
+        ty = cy + math.sin(tip_ang) * r
+        # Backward unit tangent along clockwise sweep in y-down screen coordinates
+        bx = math.sin(tip_ang)
+        by = -math.cos(tip_ang)
+        arm = hi * 0.145
+        for spread in (-0.72, 0.72):
+            cs, sn = math.cos(spread), math.sin(spread)
+            ex = tx + (bx * cs - by * sn) * arm
+            ey = ty + (bx * sn + by * cs) * arm
+            cls._draw_aa_round_segment(surf, (tx, ty), (ex, ey), cap_r, rgba)
         final = pygame.transform.smoothscale(surf, (size, size))
         cls._asset_cache[cache_key] = final
         return final
 
     @classmethod
     def _make_bot_icon(cls, size: int, color: tuple[int, int, int]) -> pygame.Surface:
-        """Load and cache the 'New Bot' icon asset with crisp multi-stage downscaling."""
-        cache_key = (f"dialog_bot_icon:{DIALOG_ROBOT_ICON_FILE}", (size, size))
+        """Create and cache a clean 4x-supersampled minimalist opponent-selector vector icon."""
+        cache_key = ("dialog_bot_v2", size, color)
         if cache_key in cls._asset_cache:
             return cls._asset_cache[cache_key]
 
-        path = ASSETS_DIR / DIALOG_ROBOT_ICON_FILE
-        if path.is_file():
-            raw = cls._get_raw_image(DIALOG_ROBOT_ICON_FILE)
-            image = raw.convert_alpha() if pygame.display.get_surface() is not None else raw.copy()
-            w, h = image.get_size()
-            corner_alpha = min(
-                image.get_at((0, 0))[3],
-                image.get_at((w - 1, 0))[3],
-                image.get_at((0, h - 1))[3],
-                image.get_at((w - 1, h - 1))[3],
-            )
-            if corner_alpha >= 240:
-                # Opaque portrait: tight upper-centered crop around head/shoulders +
-                # glowing '?', multi-stage downscale, and 4x-supersampled circular
-                # avatar badge with crisp emerald rim matching the dialog avatars.
-                side = min(w, h)
-                crop_side = max(1, round(side * 0.78))
-                crop_x = (w - crop_side) // 2
-                crop_y = min(h - crop_side, max(0, round((h - side) // 2 + side * 0.04)))
-                crop = pygame.Rect(crop_x, crop_y, crop_side, crop_side)
-                image = image.subsurface(crop).copy()
-
-                hi = max(96, size * 4)
-                cur = crop_side
-                while cur > hi * 2:
-                    cur //= 2
-                    image = pygame.transform.smoothscale(image, (cur, cur))
-                hi_img = pygame.transform.smoothscale(image, (hi, hi))
-
-                center = (hi // 2, hi // 2)
-                radius = hi // 2
-                mask = pygame.Surface((hi, hi), pygame.SRCALPHA)
-                pygame.draw.circle(mask, (255, 255, 255, 255), center, radius)
-                hi_img.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
-
-                rim_w = max(3, round(hi * 0.055))
-                pygame.draw.circle(
-                    hi_img, (52, 211, 153, 220), center, radius - 1, width=rim_w
-                )
-                icon = pygame.transform.smoothscale(hi_img, (size, size))
-                cls._asset_cache[cache_key] = icon
-                return icon
-
-            bounds = image.get_bounding_rect(min_alpha=8)
-            if bounds.width > 0 and bounds.height > 0:
-                image = image.subsurface(bounds).copy()
-
-            # Two-stage smooth downscale preserves glowing eyes and crisp outlines
-            bw, bh = image.get_size()
-            mid_side = max(128, size * 4)
-            if max(bw, bh) > mid_side:
-                mid_scale = mid_side / max(bw, bh)
-                image = pygame.transform.smoothscale(
-                    image,
-                    (max(1, round(bw * mid_scale)), max(1, round(bh * mid_scale))),
-                )
-                bw, bh = image.get_size()
-
-            fit_scale = min(size / max(1, bw), size / max(1, bh))
-            scaled = pygame.transform.smoothscale(
-                image,
-                (
-                    max(1, min(size, round(bw * fit_scale))),
-                    max(1, min(size, round(bh * fit_scale))),
-                ),
-            )
-            icon = pygame.Surface((size, size), pygame.SRCALPHA)
-            icon.blit(scaled, scaled.get_rect(center=(size // 2, size // 2)))
-            cls._asset_cache[cache_key] = icon
-            return icon
-
-        # Fallback vector icon if asset is absent
-        hi = max(24, size * 2)
+        hi = max(64, size * 4)
         surf = pygame.Surface((hi, hi), pygame.SRCALPHA)
-        cx = hi // 2
-        stroke = max(3, hi // 14)
-        pygame.draw.line(surf, color, (cx, int(hi * 0.14)), (cx, int(hi * 0.30)), stroke)
-        pygame.draw.circle(surf, color, (cx, int(hi * 0.14)), max(3, hi // 12))
-        head = pygame.Rect(int(hi * 0.16), int(hi * 0.30), int(hi * 0.68), int(hi * 0.56))
-        pygame.draw.rect(surf, color, head, width=stroke, border_radius=max(6, hi // 6))
+        surf.fill((*color, 0))
+        stroke = max(5, round(hi * 0.080))
+        cap_r = max(2, stroke // 2)
+        rgba = (*color, 255)
+        cx1 = hi * 0.40
+        pygame.draw.circle(surf, rgba, (round(cx1), round(hi * 0.34)), round(hi * 0.14), width=stroke)
+        for i in range(37):
+            ang = math.pi + math.pi * (i / 36)
+            px = round(cx1 + math.cos(ang) * hi * 0.25)
+            py = round(hi * 0.77 + math.sin(ang) * hi * 0.195)
+            pygame.draw.circle(surf, rgba, (px, py), cap_r)
+        cx2 = hi * 0.67
+        sec = (*color, 200)
+        sec_r = max(2, round(cap_r * 0.88))
+        for i in range(25):
+            ang = math.radians(-78 + 168 * (i / 24))
+            px = round(cx2 + math.cos(ang) * hi * 0.108)
+            py = round(hi * 0.37 + math.sin(ang) * hi * 0.108)
+            pygame.draw.circle(surf, sec, (px, py), sec_r)
+        for i in range(21):
+            ang = math.radians(-64 + 64 * (i / 20))
+            px = round(cx2 + math.cos(ang) * hi * 0.185)
+            py = round(hi * 0.77 + math.sin(ang) * hi * 0.17)
+            pygame.draw.circle(surf, sec, (px, py), sec_r)
+        final = pygame.transform.smoothscale(surf, (size, size))
+        cls._asset_cache[cache_key] = final
+        return final
+
+    @classmethod
+    def _make_pgn_icon(
+        cls, kind: str, size: int, color: tuple[int, int, int]
+    ) -> pygame.Surface:
+        """Create and cache crisp 4x-supersampled copy, save/download, or check icons."""
+        cache_key = (f"pgn_icon:{kind}", size, color)
+        if cache_key in cls._asset_cache:
+            return cls._asset_cache[cache_key]
+
+        hi = max(56, size * 4)
+        surf = pygame.Surface((hi, hi), pygame.SRCALPHA)
+        surf.fill((*color, 0))
+        stroke = max(4, round(hi * 0.082))
+        cap_r = max(2, stroke // 2)
+        col = (*color, 255)
+        if kind == "copy":
+            front = pygame.Rect(round(hi * 0.34), round(hi * 0.34), round(hi * 0.46), round(hi * 0.48))
+            pygame.draw.rect(surf, col, front, width=stroke, border_radius=round(hi * 0.09))
+            bx0, by0 = hi * 0.20, hi * 0.18
+            bx1, by1 = hi * 0.63, hi * 0.64
+            back_col = (*color, 205)
+            cls._draw_aa_round_segment(surf, (bx0, by1), (bx0, by0), cap_r, back_col)
+            cls._draw_aa_round_segment(surf, (bx0, by0), (bx1, by0), cap_r, back_col)
+        elif kind == "save":
+            cx = hi * 0.50
+            top_y = hi * 0.18
+            mid_y = hi * 0.58
+            arm = hi * 0.145
+            cls._draw_aa_round_segment(surf, (cx, top_y), (cx, mid_y), cap_r, col)
+            cls._draw_aa_round_segment(surf, (cx - arm, mid_y - arm), (cx, mid_y), cap_r, col)
+            cls._draw_aa_round_segment(surf, (cx + arm, mid_y - arm), (cx, mid_y), cap_r, col)
+            tx0, tx1 = hi * 0.20, hi * 0.80
+            ty0, ty1 = hi * 0.64, hi * 0.80
+            cls._draw_aa_round_segment(surf, (tx0, ty0), (tx0, ty1), cap_r, col)
+            cls._draw_aa_round_segment(surf, (tx0, ty1), (tx1, ty1), cap_r, col)
+            cls._draw_aa_round_segment(surf, (tx1, ty1), (tx1, ty0), cap_r, col)
+        else:
+            p0 = (hi * 0.21, hi * 0.52)
+            p1 = (hi * 0.42, hi * 0.73)
+            p2 = (hi * 0.79, hi * 0.29)
+            cls._draw_aa_round_segment(surf, p0, p1, cap_r, col)
+            cls._draw_aa_round_segment(surf, p1, p2, cap_r, col)
         final = pygame.transform.smoothscale(surf, (size, size))
         cls._asset_cache[cache_key] = final
         return final
 
     @classmethod
     def _make_close_icon(cls, size: int, color: tuple[int, int, int]) -> pygame.Surface:
-        """Create and cache a crisp 2x-supersampled '×' icon."""
-        cache_key = (f"dialog_close:{color}", (size, size))
+        """Create and cache a crisp 4x-supersampled slender 'x' icon."""
+        cache_key = ("dialog_close_v2", size, color)
         if cache_key in cls._asset_cache:
             return cls._asset_cache[cache_key]
 
-        hi = max(24, size * 2)
+        hi = max(56, size * 4)
         surf = pygame.Surface((hi, hi), pygame.SRCALPHA)
-        pad = int(hi * 0.22)
-        stroke = max(4, hi // 10)
-        pygame.draw.line(surf, color, (pad, pad), (hi - pad, hi - pad), stroke)
-        pygame.draw.line(surf, color, (hi - pad, pad), (pad, hi - pad), stroke)
+        surf.fill((*color, 0))
+        pad = hi * 0.24
+        cap_r = max(2, round(hi * 0.042))
+        rgba = (*color, 255)
+        cls._draw_aa_round_segment(surf, (pad, pad), (hi - pad, hi - pad), cap_r, rgba)
+        cls._draw_aa_round_segment(surf, (hi - pad, pad), (pad, hi - pad), cap_r, rgba)
         final = pygame.transform.smoothscale(surf, (size, size))
         cls._asset_cache[cache_key] = final
         return final
 
+    def _get_endgame_card_bg(
+        self, size: tuple[int, int], radius: int, category: str
+    ) -> pygame.Surface:
+        """Render and cache a matte warm-walnut dialog card with soft ambient crest glow."""
+        key = (size[0], size[1], radius, category)
+        cached = self._dialog_card_bg_cache.get(key)
+        if cached is not None:
+            return cached
+        w, h = max(4, size[0]), max(4, size[1])
+        card = pygame.Surface((w, h), pygame.SRCALPHA)
+        top_rgb = (44, 42, 38)
+        bot_rgb = (33, 31, 28)
+        if category == "win":
+            glow_rgb = (132, 174, 96)
+        elif category == "loss":
+            glow_rgb = (206, 102, 94)
+        else:
+            glow_rgb = (154, 170, 188)
+
+        ny = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+        nx = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
+        r = top_rgb[0] + (bot_rgb[0] - top_rgb[0]) * ny
+        g = top_rgb[1] + (bot_rgb[1] - top_rgb[1]) * ny
+        b = top_rgb[2] + (bot_rgb[2] - top_rgb[2]) * ny
+
+        dx = (nx - 0.5) * 1.65
+        dy = (ny - 0.14) * 2.35
+        bloom = np.exp(-3.6 * (dx * dx + dy * dy)) * 0.115
+        r = np.clip(r + (glow_rgb[0] - r) * bloom, 0, 255).astype(np.uint8)
+        g = np.clip(g + (glow_rgb[1] - g) * bloom, 0, 255).astype(np.uint8)
+        b = np.clip(b + (glow_rgb[2] - b) * bloom, 0, 255).astype(np.uint8)
+        rgb = np.stack([r, g, b], axis=2)
+        arr = pygame.surfarray.pixels3d(card)
+        arr[:, :, :] = np.transpose(rgb, (1, 0, 2))
+        del arr
+        alpha_arr = pygame.surfarray.pixels_alpha(card)
+        alpha_arr[:, :] = 252
+        del alpha_arr
+
+        if w > radius * 2 + 6:
+            pygame.draw.line(
+                card,
+                (255, 250, 242, 20),
+                (radius + 2, 1),
+                (w - radius - 2, 1),
+                1,
+            )
+        mask = self._get_aa_rounded_rect((w, h), radius, (255, 255, 255, 255))
+        card.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+        border = self._get_aa_rounded_rect((w, h), radius, None, (72, 68, 62, 255), 1)
+        card.blit(border, (0, 0))
+        if len(self._dialog_card_bg_cache) >= 12:
+            self._dialog_card_bg_cache.clear()
+        self._dialog_card_bg_cache[key] = card
+        return card
+
+    def _get_aa_avatar_ring(
+        self, diameter: int, color: tuple[int, int, int], width: int, glow: bool
+    ) -> pygame.Surface:
+        """Render and cache a fringe-free 2x-supersampled circular avatar border ring."""
+        key = (diameter, color, width, glow)
+        cached = self._avatar_ring_cache.get(key)
+        if cached is not None:
+            return cached
+        pad = 10 if glow else 4
+        out_d = diameter + pad * 2
+        hi = out_d * 2
+        surf = pygame.Surface((hi, hi), pygame.SRCALPHA)
+        surf.fill((*color, 0))
+        c = hi // 2
+        r = diameter
+        if glow:
+            for extra, alpha in ((11, 14), (7, 26), (3, 44)):
+                pygame.draw.circle(surf, (*color, alpha), (c, c), r + extra, width=4)
+        pygame.draw.circle(surf, (*color, 235), (c, c), r + 1, width=max(2, width * 2))
+        out = pygame.transform.smoothscale(surf, (out_d, out_d))
+        if len(self._avatar_ring_cache) >= 24:
+            self._avatar_ring_cache.clear()
+        self._avatar_ring_cache[key] = out
+        return out
+
+    def _draw_modern_dialog_button(
+        self,
+        target: pygame.Surface,
+        button: Button,
+        label: str,
+        icon: pygame.Surface,
+        *,
+        primary: bool,
+        radius: int,
+        ox: int = 0,
+        oy: int = 0,
+    ) -> None:
+        """Paint a flat, tactile, anti-aliased matte action button (zero chunky 3D shadow)."""
+        press_y = round(button._pressed_t) if button.press_feedback else 0
+        rect = button.base_rect.move(-ox, -oy + press_y)
+        ht = max(0.0, min(1.0, float(button._hover_t)))
+        if primary:
+            top_col = _lerp_tc_rgb((122, 160, 90), (136, 174, 103), ht)
+            bot_col = _lerp_tc_rgb((99, 134, 71), (112, 149, 82), ht)
+            border_col = _lerp_tc_rgb((142, 180, 109), (160, 198, 126), ht)
+            text_col = (248, 250, 245)
+        else:
+            top_col = _lerp_tc_rgb((55, 52, 48), (68, 64, 59), ht)
+            bot_col = _lerp_tc_rgb((47, 45, 41), (59, 56, 51), ht)
+            border_col = _lerp_tc_rgb((76, 72, 66), (94, 89, 82), ht)
+            text_col = (232, 227, 219)
+
+        grad_key = (rect.width, rect.height, top_col, bot_col, radius)
+        surf = self._resign_btn_grad_cache.get(grad_key)
+        if surf is None:
+            w, h = max(2, rect.width), max(2, rect.height)
+            surf = pygame.Surface((w, h), pygame.SRCALPHA)
+            strip = pygame.Surface((1, h), pygame.SRCALPHA)
+            for y in range(h):
+                c = _lerp_tc_rgb(top_col, bot_col, y / max(1, h - 1))
+                strip.set_at((0, y), (*c, 255))
+            surf.blit(pygame.transform.scale(strip, (w, h)), (0, 0))
+            if w > radius * 2 + 4:
+                sheen_a = 36 if primary else 16
+                pygame.draw.line(surf, (255, 255, 255, sheen_a), (radius, 1), (w - radius, 1), 1)
+            mask = self._get_aa_rounded_rect((w, h), radius, (255, 255, 255, 255))
+            surf.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+            if len(self._resign_btn_grad_cache) >= 48:
+                self._resign_btn_grad_cache.clear()
+            self._resign_btn_grad_cache[grad_key] = surf
+        target.blit(surf, rect.topleft)
+        border = self._get_aa_rounded_rect(rect.size, radius, None, (*border_col, 255), 1)
+        target.blit(border, rect.topleft)
+
+        gap = max(6, round(8 * self._scale))
+        max_lbl_w = max(24, rect.width - icon.get_width() - gap - 16)
+        txt = self._get_cached_text(
+            self._font_dlg_btn,
+            self._ellipsize(label, self._font_dlg_btn, max_lbl_w),
+            text_col,
+        )
+        total_w = icon.get_width() + gap + txt.get_width()
+        sx = rect.centerx - total_w // 2
+        target.blit(icon, icon.get_rect(midleft=(sx, rect.centery)))
+        target.blit(txt, txt.get_rect(midleft=(sx + icon.get_width() + gap, rect.centery)))
+
     @staticmethod
     def _make_dialog_shadow(size: tuple[int, int], radius: int) -> pygame.Surface:
-        """Pre-render a soft layered elevation shadow behind the Game Over card."""
-        pad = 22
+        """Pre-render a soft wide layered elevation shadow behind the Game Over card."""
+        pad = 28
         w, h = size
         shadow = pygame.Surface((w + pad * 2, h + pad * 2), pygame.SRCALPHA)
-        for spread, alpha in ((18, 18), (12, 32), (6, 52), (2, 75)):
+        for spread, alpha, dy in ((24, 12, 12), (16, 22, 9), (10, 34, 6), (5, 48, 3), (2, 62, 1)):
             rect = pygame.Rect(
                 pad - spread,
-                pad - spread + 6,
+                pad - spread + dy,
                 w + spread * 2,
                 h + spread * 2,
             )
             pygame.draw.rect(
-                shadow, (0, 0, 0, alpha), rect, border_radius=radius + spread
+                shadow, (6, 5, 4, alpha), rect, border_radius=radius + spread
             )
         return shadow
 
     def _build_endgame_dialog_layout(self) -> None:
-        """Compute responsive Game Over dialog geometry, fonts, icons, and buttons."""
-        # Use board area on wide screens; span full screen on narrow windows (e.g. 455px)
+        """Compute sleek, responsive Game Over dialog geometry (Play Again + New Bot only)."""
         use_full_screen = self._board_area.width < 340 or self.width <= 560
         container = (
             pygame.Rect(0, 0, self.width, self.height)
@@ -5159,63 +6543,44 @@ class GameScreen(BaseScreen):
         )
         self._popup_overlay_rect = container
         self._popup_overlay = pygame.Surface(container.size, pygame.SRCALPHA)
-        self._popup_overlay.fill((12, 11, 10, DIALOG_OVERLAY_ALPHA))
+        self._popup_overlay.fill((11, 10, 9, DIALOG_OVERLAY_ALPHA))
 
         margin_x = 12 if container.width <= 480 else 24
         margin_y = 10 if container.height <= 460 else 20
         avail_w = max(DIALOG_MIN_WIDTH, container.width - margin_x * 2)
         avail_h = max(260, container.height - margin_y * 2)
 
-        desired_w = round(DIALOG_MAX_WIDTH * max(0.88, min(1.05, self._scale)))
-        card_w = max(DIALOG_MIN_WIDTH, min(DIALOG_MAX_WIDTH, avail_w, desired_w))
-        # On narrow ~455px windows, let the card use generous width for clean breathing room
+        max_w = 404
+        desired_w = round(max_w * max(0.88, min(1.06, self._scale)))
+        card_w = max(DIALOG_MIN_WIDTH, min(max_w, avail_w, desired_w))
         if container.width <= 520:
-            card_w = min(DIALOG_MAX_WIDTH, avail_w)
+            card_w = min(max_w, avail_w)
 
-        # Adaptive density scale based on actual available width & height
-        h_ratio = min(1.0, avail_h / 455.0)
-        w_ratio = min(1.0, card_w / 400.0)
+        h_ratio = min(1.0, avail_h / 420.0)
+        w_ratio = min(1.0, card_w / 390.0)
         d_scale = max(0.68, min(1.0, min(h_ratio, w_ratio)))
 
-        pad_x = max(14, round(DIALOG_PAD_X * d_scale))
-        pad_y = max(12, round(DIALOG_PAD_Y * h_ratio))
-        section_gap = max(8, round(DIALOG_SECTION_GAP * h_ratio))
-        btn_gap = max(8, round(DIALOG_BUTTON_GAP * w_ratio))
+        pad_x = max(16, round(28 * d_scale))
+        pad_y = max(14, round(26 * h_ratio))
+        section_gap = max(10, round(20 * h_ratio))
+        btn_gap = max(9, round(11 * w_ratio))
 
-        # Typography using real font-weight files
-        self._font_dlg_title = self._load_dialog_font(
-            max(22, round(32 * d_scale)), "bold"
-        )
-        self._font_dlg_sub = self._load_dialog_font(
-            max(13, round(16 * d_scale)), "regular"
-        )
-        self._font_dlg_meta = self._load_dialog_font(
-            max(11, round(13 * d_scale)), "regular"
-        )
-        self._font_dlg_player = self._load_dialog_font(
-            max(13, round(17 * d_scale)), "semibold"
-        )
-        self._font_dlg_elo = self._load_dialog_font(
-            max(11, round(13 * d_scale)), "regular"
-        )
-        self._font_dlg_vs = self._load_dialog_font(
-            max(11, round(14 * d_scale)), "bold"
-        )
-        self._font_dlg_btn = self._load_dialog_font(
-            max(13, round(16 * d_scale)), "bold"
-        )
+        self._font_dlg_title = self._load_dialog_font(max(21, round(29 * d_scale)), "bold")
+        self._font_dlg_sub = self._load_dialog_font(max(12, round(14.5 * d_scale)), "regular")
+        self._font_dlg_meta = self._load_dialog_font(max(11, round(12.5 * d_scale)), "regular")
+        self._font_dlg_player = self._load_dialog_font(max(13, round(15.5 * d_scale)), "semibold")
+        self._font_dlg_elo = self._load_dialog_font(max(11, round(12.5 * d_scale)), "regular")
+        self._font_dlg_vs = self._load_dialog_font(max(11, round(12.5 * d_scale)), "semibold")
+        self._font_dlg_btn = self._load_dialog_font(max(13, round(14.5 * d_scale)), "semibold")
 
-        result_icon_sz = max(
-            DIALOG_RESULT_ICON_MIN, round(DIALOG_RESULT_ICON_BASE * h_ratio)
-        )
-        avatar_sz = max(DIALOG_AVATAR_MIN, round(DIALOG_AVATAR_BASE * min(h_ratio, w_ratio)))
-        crown_sz = max(16, round(22 * d_scale))
-        btn_h = max(DIALOG_BUTTON_HEIGHT_MIN, round(DIALOG_BUTTON_HEIGHT_BASE * h_ratio))
-        btn_icon_sz = max(18, min(24, round(DIALOG_BUTTON_ICON_BASE * d_scale)))
+        result_icon_sz = max(34, round(50 * h_ratio))
+        avatar_sz = max(46, round(74 * min(h_ratio, w_ratio)))
+        crown_sz = max(16, round(21 * d_scale))
+        btn_h = max(38, round(46 * h_ratio))
+        btn_icon_sz = max(15, round(17 * d_scale))
 
         inner_w = card_w - pad_x * 2
-        stack_buttons = inner_w < 260
-        buttons_block_h = (btn_h * 2 + btn_gap) if stack_buttons else btn_h
+        stack_buttons = inner_w < 252
 
         title_h = self._font_dlg_title.get_linesize()
         sub_h = self._font_dlg_sub.get_linesize()
@@ -5223,11 +6588,11 @@ class GameScreen(BaseScreen):
         name_h = self._font_dlg_player.get_linesize()
         elo_h = self._font_dlg_elo.get_linesize()
 
-        # Compress gently if total vertical content exceeds avail_h (e.g. very short windows)
-        crown_gap = max(2, round(3 * h_ratio))
-        name_gap = max(5, round(8 * h_ratio))
-        title_gap = max(4, round(6 * h_ratio))
-        sub_gap = max(2, round(4 * h_ratio))
+        crown_gap = max(1, round(2 * h_ratio))
+        name_gap = max(6, round(9 * h_ratio))
+        title_gap = max(7, round(10 * h_ratio))
+        sub_gap = max(2, round(3 * h_ratio))
+        meta_gap = max(2, round(4 * h_ratio))
 
         def _compute_total_h(icon_s: int, av_s: int, py: int, s_gap: int, bh: int) -> int:
             b_block = (bh * 2 + btn_gap) if stack_buttons else bh
@@ -5238,7 +6603,7 @@ class GameScreen(BaseScreen):
                 + title_h
                 + sub_gap
                 + sub_h
-                + sub_gap
+                + meta_gap
                 + meta_h
                 + s_gap
                 + crown_sz
@@ -5246,8 +6611,9 @@ class GameScreen(BaseScreen):
                 + av_s
                 + name_gap
                 + name_h
+                + 2
                 + elo_h
-                + s_gap
+                + round(s_gap * 1.15)
                 + b_block
                 + py
             )
@@ -5259,7 +6625,7 @@ class GameScreen(BaseScreen):
             avatar_sz = max(40, int(avatar_sz * shrink))
             pad_y = max(10, int(pad_y * shrink))
             section_gap = max(6, int(section_gap * shrink))
-            btn_h = max(36, int(btn_h * shrink))
+            btn_h = max(34, int(btn_h * shrink))
             total_h = _compute_total_h(result_icon_sz, avatar_sz, pad_y, section_gap, btn_h)
 
         card_h = min(avail_h, max(total_h, 240))
@@ -5270,14 +6636,14 @@ class GameScreen(BaseScreen):
             self._popup_rect.center = self._board.board_rect.center
             self._popup_rect.clamp_ip(container.inflate(-margin_x * 2, -margin_y * 2))
 
-        self._popup_radius = max(12, round(DIALOG_CORNER_RADIUS * d_scale))
+        self._popup_radius = max(12, round(16 * d_scale))
+        self._popup_btn_radius = max(8, round(10 * d_scale))
         self._popup_pad_x = pad_x
         self._popup_pad_y = pad_y
         self._popup_avatar_size = avatar_sz
         self._popup_result_icon_size = result_icon_sz
         self._popup_crown_size = crown_sz
 
-        # Cache dialog-sized avatars, result icons, crown badge, and button icons
         self._popup_player_avatar = self._load_avatar(PLAYER_AVATAR_IMAGE, avatar_sz)
         self._popup_bot_avatar = self._load_avatar(self._opponent_image, avatar_sz)
         self._popup_result_icons = {
@@ -5286,24 +6652,22 @@ class GameScreen(BaseScreen):
             "draw": self._make_dialog_result_icon("draw", result_icon_sz),
         }
         self._popup_crown_icon = self._make_crown_badge(crown_sz)
-        self._popup_replay_icon = self._load_action_icon(
-            "restart.jpg", btn_icon_sz, (255, 255, 255)
-        )
-        bot_icon_sz = max(28, min(btn_h - 8, round(btn_h * 0.80)))
-        self._popup_bot_icon = self._make_bot_icon(bot_icon_sz, THEME_TEXT)
-        self._popup_close_icon = self._make_close_icon(DIALOG_CLOSE_ICON_SIZE, THEME_TEXT)
+        self._popup_replay_icon = self._make_replay_icon(btn_icon_sz, (248, 250, 245))
+        self._popup_bot_icon = self._make_bot_icon(btn_icon_sz, (232, 227, 219))
+        close_icon_sz = max(14, round(15 * d_scale))
+        self._popup_close_icon = self._make_close_icon(close_icon_sz, (166, 160, 151))
+        self._popup_close_icon_hover = self._make_close_icon(close_icon_sz, (238, 234, 226))
         self._popup_shadow_surface = self._make_dialog_shadow(
             self._popup_rect.size, self._popup_radius
         )
 
-        # Compute internal vertical anchor coordinates (relative to self._popup_rect.top)
         y = self._popup_rect.top + pad_y
         self._popup_icon_cy = y + result_icon_sz // 2
         y += result_icon_sz + title_gap
         self._popup_title_cy = y + title_h // 2
         y += title_h + sub_gap
         self._popup_sub_cy = y + sub_h // 2
-        y += sub_h + sub_gap
+        y += sub_h + meta_gap
         self._popup_meta_cy = y + meta_h // 2
         y += meta_h + section_gap
 
@@ -5312,18 +6676,16 @@ class GameScreen(BaseScreen):
         self._popup_avatar_cy = y + avatar_sz // 2
         y += avatar_sz + name_gap
         self._popup_name_top = y
-        self._popup_elo_top = y + name_h
+        self._popup_elo_top = y + name_h + 2
 
-        # Balanced horizontal columns for Player | VS | Bot
-        vs_w = max(34, self._font_dlg_vs.size("VS")[0] + 16)
+        vs_w = max(36, round(46 * d_scale))
         col_w = max(avatar_sz + 8, (inner_w - vs_w - 8) // 2)
         self._popup_col_w = col_w
         self._popup_player_cx = self._popup_rect.left + pad_x + col_w // 2
         self._popup_bot_cx = self._popup_rect.right - pad_x - col_w // 2
 
-        # Close button: minimum 40x40 hit target, comfortably inset top-right
         close_s = DIALOG_CLOSE_SIZE
-        close_inset = max(10, min(14, pad_x // 2))
+        close_inset = max(8, min(12, pad_x // 2))
         self._btn_popup_close = Button(
             pygame.Rect(
                 self._popup_rect.right - close_s - close_inset,
@@ -5333,34 +6695,30 @@ class GameScreen(BaseScreen):
             ),
             "",
             self._font_dlg_btn,
-            color=DIALOG_CLOSE_BG,
-            hover_color=DIALOG_CLOSE_HOVER,
+            color=(40, 38, 35),
+            hover_color=(58, 55, 50),
             text_color=THEME_TEXT,
             border_radius=max(8, close_s // 4),
-            border_color=DIALOG_CARD_BORDER,
-            border_width=1,
-            accent_color=THEME_GREEN,
             press_feedback=True,
         )
 
-        # Action buttons at bottom of card (side-by-side or stacked on ultra-narrow screens)
-        btn_rad = max(8, round(10 * d_scale))
+        primary_bottom = self._popup_rect.bottom - pad_y
         if stack_buttons:
             rematch_rect = pygame.Rect(
                 self._popup_rect.left + pad_x,
-                self._popup_rect.bottom - pad_y - btn_h * 2 - btn_gap,
+                primary_bottom - btn_h * 2 - btn_gap,
                 inner_w,
                 btn_h,
             )
             bots_rect = pygame.Rect(
                 self._popup_rect.left + pad_x,
-                self._popup_rect.bottom - pad_y - btn_h,
+                primary_bottom - btn_h,
                 inner_w,
                 btn_h,
             )
         else:
             btn_w = (inner_w - btn_gap) // 2
-            btn_y = self._popup_rect.bottom - pad_y - btn_h
+            btn_y = primary_bottom - btn_h
             rematch_rect = pygame.Rect(
                 self._popup_rect.left + pad_x, btn_y, btn_w, btn_h
             )
@@ -5372,30 +6730,20 @@ class GameScreen(BaseScreen):
             rematch_rect,
             "",
             self._font_dlg_btn,
-            color=THEME_GREEN,
-            hover_color=THEME_GREEN_HOVER_TOP,
-            text_color=(255, 255, 255),
-            border_radius=btn_rad,
-            accent=True,
-            gradient_colors=(THEME_GREEN, THEME_GREEN_DARK),
-            hover_gradient_colors=(THEME_GREEN_HOVER_TOP, THEME_GREEN_HOVER_BOT),
-            border_color=THEME_GREEN_DARK,
-            border_width=1,
-            accent_color=THEME_GREEN,
+            color=(122, 160, 90),
+            hover_color=(136, 174, 103),
+            text_color=(248, 250, 245),
+            border_radius=self._popup_btn_radius,
             press_feedback=True,
         )
         self._btn_popup_bots = Button(
             bots_rect,
             "",
             self._font_dlg_btn,
-            color=DIALOG_SECONDARY_BG,
-            hover_color=DIALOG_SECONDARY_HOVER,
-            text_color=THEME_TEXT,
-            border_radius=btn_rad,
-            border_color=DIALOG_CARD_BORDER,
-            border_width=1,
-            accent=True,
-            accent_color=DIALOG_ROBOT_ACCENT,
+            color=(55, 52, 48),
+            hover_color=(68, 64, 59),
+            text_color=(232, 227, 219),
+            border_radius=self._popup_btn_radius,
             press_feedback=True,
         )
         self._popup_card_surface = pygame.Surface(self._popup_rect.size, pygame.SRCALPHA)
@@ -5403,7 +6751,7 @@ class GameScreen(BaseScreen):
     def _render_endgame_card_contents(
         self, target: pygame.Surface, ox: int, oy: int
     ) -> None:
-        """Draw the Game Over card interior onto *target* offset by `(-ox, -oy)`."""
+        """Draw the clean, matte editorial Game Over card interior onto *target*."""
         assert self._game is not None
         outcome = self._game.outcome
         category, headline, subtitle = format_endgame_dialog_text(
@@ -5411,180 +6759,162 @@ class GameScreen(BaseScreen):
         )
 
         if category == "win":
-            accent = DIALOG_WIN_COLOR
+            title_color = (164, 202, 130)
+            win_ring = (138, 178, 102)
         elif category == "loss":
-            accent = DIALOG_LOSS_COLOR
+            title_color = (224, 130, 122)
+            win_ring = (212, 114, 106)
         else:
-            accent = DIALOG_DRAW_COLOR
+            title_color = (222, 224, 226)
+            win_ring = (146, 162, 180)
+        neutral_ring = (76, 72, 66)
 
         r = self._popup_rect.move(-ox, -oy)
-        rad = self._popup_radius
+        card_bg = self._get_endgame_card_bg(r.size, self._popup_radius, category)
+        target.blit(card_bg, r.topleft)
 
-        # Card surface + subtle top highlight + crisp border
-        pygame.draw.rect(target, DIALOG_CARD_BG, r, border_radius=rad)
-        pygame.draw.rect(target, DIALOG_CARD_BORDER, r, width=1, border_radius=rad)
-        # Subtle colored accent bar along top edge (clamped inside corner radius)
-        bar_inset = rad + 2
-        if r.width > bar_inset * 2:
-            pygame.draw.line(
-                target,
-                accent,
-                (r.left + bar_inset, r.top + 1),
-                (r.right - bar_inset, r.top + 1),
-                width=2,
-            )
-
-        # 1. Result icon + Headline + Subtitle + optional concise stats line
         res_icon = self._popup_result_icons[category]
         target.blit(res_icon, res_icon.get_rect(center=(r.centerx, self._popup_icon_cy - oy)))
 
-        max_text_w = max(80, r.width - self._popup_pad_x * 2 - 20)
-        title_text = self._ellipsize(headline, self._font_dlg_title, max_text_w)
-        title_surf = self._get_cached_text(self._font_dlg_title, title_text, accent)
-        target.blit(
-            title_surf,
-            title_surf.get_rect(center=(r.centerx, self._popup_title_cy - oy)),
+        max_text_w = max(80, r.width - self._popup_pad_x * 2 - 16)
+        title_surf = self._get_cached_text(
+            self._font_dlg_title,
+            self._ellipsize(headline, self._font_dlg_title, max_text_w),
+            title_color,
         )
+        target.blit(title_surf, title_surf.get_rect(center=(r.centerx, self._popup_title_cy - oy)))
 
-        sub_text = self._ellipsize(subtitle, self._font_dlg_sub, max_text_w)
         sub_surf = self._get_cached_text(
-            self._font_dlg_sub, sub_text, DIALOG_SUBTITLE_COLOR
+            self._font_dlg_sub,
+            self._ellipsize(subtitle, self._font_dlg_sub, max_text_w),
+            (204, 199, 190),
         )
-        target.blit(
-            sub_surf,
-            sub_surf.get_rect(center=(r.centerx, self._popup_sub_cy - oy)),
-        )
+        target.blit(sub_surf, sub_surf.get_rect(center=(r.centerx, self._popup_sub_cy - oy)))
 
         num_plies = len(self._game.san_moves)
         full_moves = (num_plies + 1) // 2
         move_lbl = f"{full_moves} move" if full_moves == 1 else f"{full_moves} moves"
-        meta_raw = f"{move_lbl}  •  {self._selected_time_control}"
-        meta_text = self._ellipsize(meta_raw, self._font_dlg_meta, max_text_w)
         meta_surf = self._get_cached_text(
-            self._font_dlg_meta, meta_text, DIALOG_META_COLOR
+            self._font_dlg_meta,
+            self._ellipsize(
+                f"{move_lbl}  ·  {self._selected_time_control}", self._font_dlg_meta, max_text_w
+            ),
+            (138, 132, 124),
         )
-        target.blit(
-            meta_surf,
-            meta_surf.get_rect(center=(r.centerx, self._popup_meta_cy - oy)),
-        )
+        target.blit(meta_surf, meta_surf.get_rect(center=(r.centerx, self._popup_meta_cy - oy)))
 
-        # 2. Player vs Bot avatars, winner ring + crown badge, names, and ELO
         av_cy = self._popup_avatar_cy - oy
         pl_cx = self._popup_player_cx - ox
         bot_cx = self._popup_bot_cx - ox
-        av_r = self._popup_avatar_size // 2
+        av_sz = self._popup_avatar_size
 
-        pl_ring_color = (
-            DIALOG_WIN_COLOR
-            if category == "win"
-            else (DIALOG_DRAW_COLOR if category == "draw" else DIALOG_LOSER_RING)
-        )
-        bot_ring_color = (
-            DIALOG_LOSS_COLOR
-            if category == "loss"
-            else (DIALOG_DRAW_COLOR if category == "draw" else DIALOG_LOSER_RING)
-        )
-        pl_ring_w = 3 if category == "win" else 2
-        bot_ring_w = 3 if category == "loss" else 2
-
-        # Winner crown badge above winning player
         if category == "win":
             target.blit(
                 self._popup_crown_icon,
-                self._popup_crown_icon.get_rect(
-                    center=(pl_cx, self._popup_crown_cy - oy)
-                ),
+                self._popup_crown_icon.get_rect(center=(pl_cx, self._popup_crown_cy - oy)),
             )
         elif category == "loss":
             target.blit(
                 self._popup_crown_icon,
-                self._popup_crown_icon.get_rect(
-                    center=(bot_cx, self._popup_crown_cy - oy)
-                ),
+                self._popup_crown_icon.get_rect(center=(bot_cx, self._popup_crown_cy - oy)),
             )
 
-        pl_rect = self._popup_player_avatar.get_rect(center=(pl_cx, av_cy))
-        bot_rect = self._popup_bot_avatar.get_rect(center=(bot_cx, av_cy))
-        target.blit(self._popup_player_avatar, pl_rect)
-        target.blit(self._popup_bot_avatar, bot_rect)
-
-        pygame.draw.circle(target, pl_ring_color, pl_rect.center, av_r + 1, width=pl_ring_w)
-        pygame.draw.circle(target, bot_ring_color, bot_rect.center, av_r + 1, width=bot_ring_w)
-
-        # Subtle VS pill between avatars
-        vs_surf = self._get_cached_text(self._font_dlg_vs, "VS", DIALOG_META_COLOR)
-        vs_pill = vs_surf.get_rect(center=(r.centerx, av_cy)).inflate(14, 8)
-        pygame.draw.rect(
-            target, THEME_PANEL_ALT, vs_pill, border_radius=vs_pill.height // 2
+        pl_ring = self._get_aa_avatar_ring(
+            av_sz,
+            win_ring if category in ("win", "draw") else neutral_ring,
+            2,
+            glow=(category == "win"),
         )
-        pygame.draw.rect(
-            target, DIALOG_CARD_BORDER, vs_pill, width=1, border_radius=vs_pill.height // 2
+        bot_ring = self._get_aa_avatar_ring(
+            av_sz,
+            win_ring if category in ("loss", "draw") else neutral_ring,
+            2,
+            glow=(category == "loss"),
         )
-        target.blit(vs_surf, vs_surf.get_rect(center=vs_pill.center))
+        target.blit(self._popup_player_avatar, self._popup_player_avatar.get_rect(center=(pl_cx, av_cy)))
+        target.blit(pl_ring, pl_ring.get_rect(center=(pl_cx, av_cy)))
+        target.blit(self._popup_bot_avatar, self._popup_bot_avatar.get_rect(center=(bot_cx, av_cy)))
+        target.blit(bot_ring, bot_ring.get_rect(center=(bot_cx, av_cy)))
 
-        # Labels under avatars (strictly clipped to column width, zero overlap)
-        col_max_w = max(48, self._popup_col_w - 6)
+        vs_surf = self._get_cached_text(self._font_dlg_vs, "vs", (128, 123, 116))
+        vs_rect = vs_surf.get_rect(center=(r.centerx, av_cy))
+        line_gap = 6
+        line_span = max(0, min(14, (bot_cx - av_sz // 2 - vs_rect.right) - line_gap * 2))
+        if line_span >= 4:
+            pygame.draw.line(
+                target,
+                (64, 60, 55),
+                (vs_rect.left - line_gap - line_span, av_cy),
+                (vs_rect.left - line_gap, av_cy),
+                1,
+            )
+            pygame.draw.line(
+                target,
+                (64, 60, 55),
+                (vs_rect.right + line_gap, av_cy),
+                (vs_rect.right + line_gap + line_span, av_cy),
+                1,
+            )
+        target.blit(vs_surf, vs_rect)
+
+        col_max_w = max(48, self._popup_col_w - 4)
         name_top = self._popup_name_top - oy
         elo_top = self._popup_elo_top - oy
 
-        you_surf = self._get_cached_text(self._font_dlg_player, "You", THEME_TEXT)
-        target.blit(you_surf, you_surf.get_rect(midtop=(pl_cx, name_top)))
-
-        bot_name_txt = self._ellipsize(
-            self._opponent_name, self._font_dlg_player, col_max_w
+        you_display = self._player_name if self._player_name != PLAYER_USERNAME else "You"
+        you_surf = self._get_cached_text(
+            self._font_dlg_player,
+            self._ellipsize(you_display, self._font_dlg_player, col_max_w),
+            (236, 232, 224),
         )
+        target.blit(you_surf, you_surf.get_rect(midtop=(pl_cx, name_top)))
+        side_lbl = "White" if self._player_color == chess.WHITE else "Black"
+        side_surf = self._get_cached_text(self._font_dlg_elo, side_lbl, (142, 136, 128))
+        target.blit(side_surf, side_surf.get_rect(midtop=(pl_cx, elo_top)))
+
         bot_name_surf = self._get_cached_text(
-            self._font_dlg_player, bot_name_txt, THEME_TEXT
+            self._font_dlg_player,
+            self._ellipsize(self._opponent_name, self._font_dlg_player, col_max_w),
+            (236, 232, 224),
         )
         target.blit(bot_name_surf, bot_name_surf.get_rect(midtop=(bot_cx, name_top)))
-
-        elo_txt = self._ellipsize(
-            f"{self._opponent_elo} ELO", self._font_dlg_elo, col_max_w
+        elo_surf = self._get_cached_text(
+            self._font_dlg_elo,
+            self._ellipsize(f"{self._opponent_elo} ELO", self._font_dlg_elo, col_max_w),
+            (142, 136, 128),
         )
-        elo_surf = self._get_cached_text(self._font_dlg_elo, elo_txt, DIALOG_META_COLOR)
         target.blit(elo_surf, elo_surf.get_rect(midtop=(bot_cx, elo_top)))
 
-        # 3. Close button and action buttons (drawn offset-aware for smooth entrance)
-        if ox == 0 and oy == 0:
-            self._btn_popup_close.draw(target)
-            target.blit(
-                self._popup_close_icon,
-                self._popup_close_icon.get_rect(
-                    center=self._btn_popup_close.base_rect.center
-                ),
+        close_r = self._btn_popup_close.base_rect.move(-ox, -oy)
+        close_ht = max(0.0, min(1.0, float(self._btn_popup_close._hover_t)))
+        if close_ht > 0.02:
+            ghost = self._get_aa_rounded_rect(
+                close_r.size, max(8, close_r.width // 4), (60, 56, 51, round(210 * close_ht))
             )
-            self._draw_labeled_icon_button(
-                self._btn_popup_rematch,
-                "Play Again",
-                icon_surface=self._popup_replay_icon,
-                text_color=(255, 255, 255),
-                font=self._font_dlg_btn,
-                surface=target,
-            )
-            self._draw_labeled_icon_button(
-                self._btn_popup_bots,
-                "New Bot",
-                icon_surface=self._popup_bot_icon,
-                text_color=THEME_TEXT,
-                font=self._font_dlg_btn,
-                surface=target,
-            )
-        else:
-            for btn, lbl, icon, txt_col in (
-                (self._btn_popup_close, "", self._popup_close_icon, THEME_TEXT),
-                (self._btn_popup_rematch, "Play Again", self._popup_replay_icon, (255, 255, 255)),
-                (self._btn_popup_bots, "New Bot", self._popup_bot_icon, THEME_TEXT),
-            ):
-                orig = btn.base_rect.copy()
-                btn.base_rect = orig.move(-ox, -oy)
-                if lbl:
-                    self._draw_labeled_icon_button(
-                        btn, lbl, icon_surface=icon, text_color=txt_col, font=self._font_dlg_btn, surface=target
-                    )
-                else:
-                    btn.draw(target)
-                    target.blit(icon, icon.get_rect(center=btn.base_rect.center))
-                btn.base_rect = orig
+            target.blit(ghost, close_r.topleft)
+        x_icon = self._popup_close_icon_hover if close_ht > 0.45 else self._popup_close_icon
+        target.blit(x_icon, x_icon.get_rect(center=close_r.center))
+
+        self._draw_modern_dialog_button(
+            target,
+            self._btn_popup_rematch,
+            "Play Again",
+            self._popup_replay_icon,
+            primary=True,
+            radius=self._popup_btn_radius,
+            ox=ox,
+            oy=oy,
+        )
+        self._draw_modern_dialog_button(
+            target,
+            self._btn_popup_bots,
+            "New Bot",
+            self._popup_bot_icon,
+            primary=False,
+            radius=self._popup_btn_radius,
+            ox=ox,
+            oy=oy,
+        )
 
     def _create_confirm_popover_surfaces(
         self, size: tuple[int, int]
@@ -5974,6 +7304,231 @@ class GameScreen(BaseScreen):
                 self._popup_shadow_surface.get_rect(center=dest_center),
             )
         self.screen.blit(anim_card, anim_card.get_rect(center=dest_center))
+
+    # ── PGN / FEN export, captured silhouettes, quality summary & F1 guide ─
+
+    @property
+    def is_shortcuts_modal_open(self) -> bool:
+        """True while the in-app F1 keyboard shortcuts overlay is visible."""
+        return self._show_shortcuts_modal
+
+    @property
+    def move_quality_counts(self) -> dict[str, int]:
+        """Return a copy of the evaluated player move-quality tallies for this match."""
+        return dict(self._move_quality_counts)
+
+    def _get_viewed_board(self) -> chess.Board:
+        if self._game is None:
+            return chess.Board()
+        if self._review_ply is not None:
+            if self._review_ply < 0:
+                return chess.Board(self._game.initial_fen)
+            history = self._game.move_history
+            if 0 <= self._review_ply < len(history):
+                return chess.Board(history[self._review_ply].fen_after)
+        return self._game.board
+
+    def current_viewed_fen(self) -> str:
+        """Return the FEN string for the currently displayed (live or reviewed) board."""
+        return self._get_viewed_board().fen()
+
+    def export_pgn(self) -> str:
+        """Build a clean standard PGN string for the current match."""
+        pgn_game = chess.pgn.Game()
+        player_is_white = self._player_color == chess.WHITE
+        white_name = self._player_name if player_is_white else self._opponent_name
+        black_name = self._opponent_name if player_is_white else self._player_name
+        pgn_game.headers["Event"] = "Chess Ken Match"
+        pgn_game.headers["Site"] = "Local"
+        pgn_game.headers["Date"] = datetime.date.today().strftime("%Y.%m.%d")
+        pgn_game.headers["Round"] = "-"
+        pgn_game.headers["White"] = white_name
+        pgn_game.headers["Black"] = black_name
+        pgn_game.headers["WhiteElo"] = "?" if player_is_white else str(self._opponent_elo)
+        pgn_game.headers["BlackElo"] = str(self._opponent_elo) if player_is_white else "?"
+        if self._selected_preset is None or self._selected_preset.base_seconds <= 0:
+            pgn_game.headers["TimeControl"] = "-"
+        else:
+            pgn_game.headers["TimeControl"] = (
+                f"{int(self._selected_preset.base_seconds)}+"
+                f"{int(self._selected_preset.increment_seconds)}"
+            )
+        if self._game is not None and self._game.is_game_over:
+            winner = self._game.outcome.winner
+            if winner == "white":
+                result_str = "1-0"
+            elif winner == "black":
+                result_str = "0-1"
+            else:
+                result_str = "1/2-1/2"
+        else:
+            result_str = "*"
+        pgn_game.headers["Result"] = result_str
+        if self._current_eco:
+            pgn_game.headers["ECO"] = self._current_eco
+        if self._current_opening and self._current_opening != "Starting Position":
+            pgn_game.headers["Opening"] = self._current_opening
+
+        if self._game is not None:
+            if self._game.initial_fen != chess.STARTING_FEN:
+                pgn_game.setup(chess.Board(self._game.initial_fen))
+            node: chess.pgn.GameNode = pgn_game
+            for info in self._game.move_history:
+                node = node.add_variation(info.move)
+
+        exporter = chess.pgn.StringExporter(headers=True, variations=False, comments=False)
+        return pgn_game.accept(exporter) + "\n"
+
+    def save_pgn_to_disk(self, directory: Path | None = None) -> Path:
+        """Save the current match PGN into *directory* (default: per-user saved_games/)."""
+        target_dir = directory if directory is not None else get_saved_games_dir()
+        target_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        safe_bot = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in self._bot_id)
+        candidate = target_dir / f"chessken_{stamp}_vs_{safe_bot or 'bot'}.pgn"
+        suffix = 1
+        while candidate.exists():
+            candidate = target_dir / f"chessken_{stamp}_vs_{safe_bot or 'bot'}_{suffix}.pgn"
+            suffix += 1
+        candidate.write_text(self.export_pgn(), encoding="utf-8")
+        return candidate
+
+    def _get_viewed_captured_pieces(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        board = self._get_viewed_board()
+        key = board.board_fen()
+        cached_key, by_w, by_b = self._captured_cache
+        if key == cached_key:
+            return by_w, by_b
+        by_w, by_b = compute_captured_pieces(board)
+        self._captured_cache = (key, by_w, by_b)
+        return by_w, by_b
+
+    def _draw_captured_strip(
+        self,
+        pieces: tuple[str, ...],
+        *,
+        captured_is_white: bool,
+        start_x: int,
+        center_y: int,
+        max_x: int,
+    ) -> int:
+        """Draw grouped mini SVG silhouettes of captured pieces and return next cursor x."""
+        if not pieces or start_x >= max_x - 10:
+            return start_x
+        icon_size = max(13, min(18, round(15.5 * self._scale)))
+        same_step = max(6, round(icon_size * 0.56))
+        group_gap = max(3, round(icon_size * 0.28))
+        tint = (224, 219, 210) if captured_is_white else (206, 200, 190)
+        x = start_x
+        prev_letter: str | None = None
+        drew_any = False
+        for letter in pieces:
+            if prev_letter is not None:
+                x += same_step if letter == prev_letter else (same_step + group_gap)
+            if x + icon_size > max_x:
+                break
+            icon = self._load_notation_piece_icon(letter, captured_is_white, icon_size, tint)
+            if icon is not None:
+                self.screen.blit(icon, icon.get_rect(midleft=(x, center_y)))
+                drew_any = True
+                prev_letter = letter
+        if not drew_any:
+            return start_x
+        return x + icon_size + max(4, round(6 * self._scale))
+
+    def _draw_shortcuts_modal(self) -> None:
+        """Render the warm matte keyboard shortcuts cheat-sheet overlay (toggled with F1)."""
+        s = max(0.72, min(1.15, self._scale))
+        overlay = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
+        overlay.fill((12, 11, 10, 178))
+        self.screen.blit(overlay, (0, 0))
+
+        margin_x = 16 if self.width <= 540 else 28
+        margin_y = 16 if self.height <= 540 else 28
+        card_w = min(round(470 * s), max(260, self.width - margin_x * 2))
+        pad_x = max(16, round(24 * s))
+        pad_y = max(14, round(20 * s))
+        font_eb = _load_tc_font(max(10, round(11 * s)), "bold")
+        font_title = _load_tc_font(max(18, round(21 * s)), "bold")
+        font_row = _load_tc_font(max(11, round(13 * s)), "regular")
+        font_key = _load_tc_font(max(10, round(11.5 * s)), "semibold")
+
+        header_h = font_eb.get_linesize() + font_title.get_linesize() + max(10, round(14 * s))
+        footer_h = font_key.get_linesize() + max(10, round(12 * s))
+        avail_rows_h = max(160, self.height - margin_y * 2 - pad_y * 2 - header_h - footer_h)
+        row_h = max(21, min(round(32 * s), avail_rows_h // len(_SHORTCUT_ITEMS)))
+        card_h = min(
+            self.height - margin_y * 2,
+            pad_y * 2 + header_h + row_h * len(_SHORTCUT_ITEMS) + footer_h,
+        )
+        card = pygame.Rect(0, 0, card_w, card_h)
+        card.center = (self.width // 2, self.height // 2)
+        self._shortcuts_card_rect = card
+
+        rad = max(12, round(14 * s))
+        card_bg = self._get_aa_rounded_rect(
+            card.size, rad, (47, 45, 41, 252), (74, 70, 64, 255), 1
+        )
+        self.screen.blit(card_bg, card.topleft)
+
+        eb_surf = self._get_cached_text(font_eb, "CONTROLS", (166, 188, 147))
+        self.screen.blit(eb_surf, (card.left + pad_x, card.top + pad_y))
+        title_surf = self._get_cached_text(font_title, "Keyboard shortcuts", (242, 240, 236))
+        self.screen.blit(
+            title_surf, (card.left + pad_x, card.top + pad_y + font_eb.get_linesize() + 1)
+        )
+
+        close_sz = max(28, round(30 * s))
+        close_rect = pygame.Rect(
+            card.right - pad_x - close_sz, card.top + pad_y, close_sz, close_sz
+        )
+        self._shortcuts_close_rect = close_rect
+        close_bg = self._get_aa_rounded_rect(
+            close_rect.size,
+            max(6, close_sz // 4),
+            (35, 33, 30, 255),
+            (66, 62, 57, 255),
+            1,
+        )
+        self.screen.blit(close_bg, close_rect.topleft)
+        x_surf = self._get_cached_text(font_row, "X", (206, 200, 190))
+        self.screen.blit(x_surf, x_surf.get_rect(center=close_rect.center))
+
+        y = card.top + pad_y + header_h
+        cap_pad_x = max(7, round(9 * s))
+        cap_h = max(17, min(row_h - 6, font_key.get_linesize() + 4))
+        for idx, (desc, key_txt) in enumerate(_SHORTCUT_ITEMS):
+            if idx > 0:
+                pygame.draw.line(
+                    self.screen,
+                    (59, 56, 51),
+                    (card.left + pad_x, y),
+                    (card.right - pad_x, y),
+                    1,
+                )
+            cy = y + row_h // 2
+            key_surf = self._get_cached_text(font_key, key_txt, (226, 232, 218))
+            cap_w = key_surf.get_width() + cap_pad_x * 2
+            cap_rect = pygame.Rect(card.right - pad_x - cap_w, cy - cap_h // 2, cap_w, cap_h)
+            cap_bg = self._get_aa_rounded_rect(
+                cap_rect.size, max(4, round(6 * s)), (35, 33, 30, 255), (66, 62, 57, 255), 1
+            )
+            self.screen.blit(cap_bg, cap_rect.topleft)
+            self.screen.blit(key_surf, key_surf.get_rect(center=cap_rect.center))
+
+            max_desc_w = max(80, cap_rect.left - (card.left + pad_x) - 10)
+            desc_surf = self._get_cached_text(
+                font_row, self._ellipsize(desc, font_row, max_desc_w), (222, 217, 208)
+            )
+            self.screen.blit(desc_surf, desc_surf.get_rect(midleft=(card.left + pad_x, cy)))
+            y += row_h
+
+        foot_surf = self._get_cached_text(
+            font_key, "Press F1, Esc, or click outside to close", (148, 142, 134)
+        )
+        self.screen.blit(
+            foot_surf, foot_surf.get_rect(midbottom=(card.centerx, card.bottom - max(10, pad_y - 4)))
+        )
 
     def _draw_labeled_icon_button(
         self,
