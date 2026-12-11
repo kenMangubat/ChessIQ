@@ -1347,8 +1347,8 @@ class GameScreen(BaseScreen):
         action_icon_size = max(16, int(19 * self._scale))
         self._action_icons: dict[str, pygame.Surface] = {
             "resign": self._load_action_icon("resign.png", action_icon_size, _TEXT),
-            "newgame": self._make_replay_icon(max(15, round(17 * self._scale)), (232, 227, 219)),
-            "restart": self._make_replay_icon(max(15, round(17 * self._scale)), (248, 250, 245)),
+            "newgame": self._load_action_icon("newgame", action_icon_size, _TEXT),
+            "restart": self._load_action_icon("restart.jpg", action_icon_size, (255, 255, 255)),
         }
         self._bar_opp_label = self._font_bar.render(
             f"{self._opponent_name} ({self._opponent_elo})", True, THEME_TEXT
@@ -6273,37 +6273,83 @@ class GameScreen(BaseScreen):
 
     @classmethod
     def _make_bot_icon(cls, size: int, color: tuple[int, int, int]) -> pygame.Surface:
-        """Create and cache a clean 4x-supersampled minimalist opponent-selector vector icon."""
-        cache_key = ("dialog_bot_v2", size, color)
+        """Load and cache the user's 'New Bot' icon asset with crisp multi-stage downscaling."""
+        cache_key = (f"dialog_bot_icon:{DIALOG_ROBOT_ICON_FILE}", (size, size))
         if cache_key in cls._asset_cache:
             return cls._asset_cache[cache_key]
 
-        hi = max(64, size * 4)
+        path = ASSETS_DIR / DIALOG_ROBOT_ICON_FILE
+        if path.is_file():
+            raw = cls._get_raw_image(DIALOG_ROBOT_ICON_FILE)
+            image = raw.convert_alpha() if pygame.display.get_surface() is not None else raw.copy()
+            w, h = image.get_size()
+            corner_alpha = min(
+                image.get_at((0, 0))[3],
+                image.get_at((w - 1, 0))[3],
+                image.get_at((0, h - 1))[3],
+                image.get_at((w - 1, h - 1))[3],
+            )
+            if corner_alpha >= 240:
+                side = min(w, h)
+                crop_side = max(1, round(side * 0.78))
+                crop_x = (w - crop_side) // 2
+                crop_y = min(h - crop_side, max(0, round((h - side) // 2 + side * 0.04)))
+                image = image.subsurface(pygame.Rect(crop_x, crop_y, crop_side, crop_side)).copy()
+
+                hi = max(96, size * 4)
+                cur = crop_side
+                while cur > hi * 2:
+                    cur //= 2
+                    image = pygame.transform.smoothscale(image, (cur, cur))
+                hi_img = pygame.transform.smoothscale(image, (hi, hi))
+
+                center = (hi // 2, hi // 2)
+                radius = hi // 2
+                mask = pygame.Surface((hi, hi), pygame.SRCALPHA)
+                pygame.draw.circle(mask, (255, 255, 255, 255), center, radius)
+                hi_img.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+
+                rim_w = max(3, round(hi * 0.05))
+                pygame.draw.circle(
+                    hi_img, (86, 178, 140, 200), center, radius - 1, width=rim_w
+                )
+                icon = pygame.transform.smoothscale(hi_img, (size, size))
+                cls._asset_cache[cache_key] = icon
+                return icon
+
+            bounds = image.get_bounding_rect(min_alpha=8)
+            if bounds.width > 0 and bounds.height > 0:
+                image = image.subsurface(bounds).copy()
+            bw, bh = image.get_size()
+            mid_side = max(128, size * 4)
+            if max(bw, bh) > mid_side:
+                mid_scale = mid_side / max(bw, bh)
+                image = pygame.transform.smoothscale(
+                    image,
+                    (max(1, round(bw * mid_scale)), max(1, round(bh * mid_scale))),
+                )
+                bw, bh = image.get_size()
+            fit_scale = min(size / max(1, bw), size / max(1, bh))
+            scaled = pygame.transform.smoothscale(
+                image,
+                (
+                    max(1, min(size, round(bw * fit_scale))),
+                    max(1, min(size, round(bh * fit_scale))),
+                ),
+            )
+            icon = pygame.Surface((size, size), pygame.SRCALPHA)
+            icon.blit(scaled, scaled.get_rect(center=(size // 2, size // 2)))
+            cls._asset_cache[cache_key] = icon
+            return icon
+
+        hi = max(24, size * 2)
         surf = pygame.Surface((hi, hi), pygame.SRCALPHA)
-        surf.fill((*color, 0))
-        stroke = max(5, round(hi * 0.080))
-        cap_r = max(2, stroke // 2)
-        rgba = (*color, 255)
-        cx1 = hi * 0.40
-        pygame.draw.circle(surf, rgba, (round(cx1), round(hi * 0.34)), round(hi * 0.14), width=stroke)
-        for i in range(37):
-            ang = math.pi + math.pi * (i / 36)
-            px = round(cx1 + math.cos(ang) * hi * 0.25)
-            py = round(hi * 0.77 + math.sin(ang) * hi * 0.195)
-            pygame.draw.circle(surf, rgba, (px, py), cap_r)
-        cx2 = hi * 0.67
-        sec = (*color, 200)
-        sec_r = max(2, round(cap_r * 0.88))
-        for i in range(25):
-            ang = math.radians(-78 + 168 * (i / 24))
-            px = round(cx2 + math.cos(ang) * hi * 0.108)
-            py = round(hi * 0.37 + math.sin(ang) * hi * 0.108)
-            pygame.draw.circle(surf, sec, (px, py), sec_r)
-        for i in range(21):
-            ang = math.radians(-64 + 64 * (i / 20))
-            px = round(cx2 + math.cos(ang) * hi * 0.185)
-            py = round(hi * 0.77 + math.sin(ang) * hi * 0.17)
-            pygame.draw.circle(surf, sec, (px, py), sec_r)
+        cx = hi // 2
+        stroke = max(3, hi // 14)
+        pygame.draw.line(surf, color, (cx, int(hi * 0.14)), (cx, int(hi * 0.30)), stroke)
+        pygame.draw.circle(surf, color, (cx, int(hi * 0.14)), max(3, hi // 12))
+        head = pygame.Rect(int(hi * 0.16), int(hi * 0.30), int(hi * 0.68), int(hi * 0.56))
+        pygame.draw.rect(surf, color, head, width=stroke, border_radius=max(6, hi // 6))
         final = pygame.transform.smoothscale(surf, (size, size))
         cls._asset_cache[cache_key] = final
         return final
@@ -6652,8 +6698,11 @@ class GameScreen(BaseScreen):
             "draw": self._make_dialog_result_icon("draw", result_icon_sz),
         }
         self._popup_crown_icon = self._make_crown_badge(crown_sz)
-        self._popup_replay_icon = self._make_replay_icon(btn_icon_sz, (248, 250, 245))
-        self._popup_bot_icon = self._make_bot_icon(btn_icon_sz, (232, 227, 219))
+        self._popup_replay_icon = self._load_action_icon(
+            "restart.jpg", btn_icon_sz, (248, 250, 245)
+        )
+        bot_icon_sz = max(22, min(btn_h - 14, round(26 * d_scale)))
+        self._popup_bot_icon = self._make_bot_icon(bot_icon_sz, (232, 227, 219))
         close_icon_sz = max(14, round(15 * d_scale))
         self._popup_close_icon = self._make_close_icon(close_icon_sz, (166, 160, 151))
         self._popup_close_icon_hover = self._make_close_icon(close_icon_sz, (238, 234, 226))

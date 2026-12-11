@@ -70,7 +70,11 @@ After implementation:
 
 1. **Do not change the design of the chessboard**: Maintain the existing board layout, geometry, borders, coordinate notation, and default color themes unless the user explicitly requests a design change.
 2. **Preserve piece assets**: Never overwrite, modify, regenerate, or replace the canonical chess piece SVGs in `assets/` (`wK.svg`, `bP.svg`, etc.) with alternative or experimental styles.
-3. **Guard test/generator scripts**: Automated tests or utility scripts must never mutate, overwrite, or clean up production visual assets in `assets/`.
+3. **Preserve the game logo (`assets/gamelogo.png`) — resize only, never alter**:
+   - Never edit, redraw, replace, recolor, restyle, or change a single detail of the original game logo ([assets/gamelogo.png](assets/gamelogo.png)).
+   - Resizing/scaling to fit UI slots, window/taskbar icons, or `.ico` resolutions (e.g., via `python -m others.make_icon` or runtime scaling) is allowed, **but nothing else about the logo may ever be changed**.
+   - Never regenerate or overwrite `assets/icons/chessken_master.png`, `assets/icons/chessken.ico`, or `assets/icons/preview_sizes.png` from any source other than the unmodified `assets/gamelogo.png`.
+4. **Guard test/generator scripts**: Automated tests or utility scripts must never mutate, overwrite, or clean up production visual assets in `assets/`.
 
 ---
 
@@ -157,7 +161,7 @@ After implementation:
 4. Never commit, push, or deploy without authorization. When pushing to GitHub, always target the official repository `https://github.com/kenMangubat/ChessIQ` without creating another folder or another repository.
 5. Never perform destructive database operations without authorization.
 6. Preserve existing project settings and dependencies.
-7. Never alter the chessboard design or overwrite chess piece assets without explicit user request.
+7. Never alter the chessboard design, overwrite chess piece assets, or modify/replace the game logo (`assets/gamelogo.png`)—resizing only is permitted—without explicit user request.
 
 ---
 
